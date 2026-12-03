@@ -1,0 +1,27 @@
+app:
+  name: DOC2Drill
+  backend_host: 127.0.0.1
+  backend_port: 8000
+  cors_origins:
+    - http://localhost:3000
+    - http://127.0.0.1:3000
+
+database:
+  sqlite_path: backend/data/doc2drill.db
+
+documents:
+  max_conversation_chars: 10000
+  allowed_extensions:
+    - .txt
+    - .md
+
+llm:
+  request_timeout_sec: 120.0
+  structured_max_retries: 2
+  qa_temperature: 0.3
+  structured_temperature: 0.2
+  grading_temperature: 0.1
+
+grading_worker:
+  poll_interval_sec: 1.0
+  max_auto_retries: 1

@@ -1,0 +1,112 @@
+"""Unified configuration loader for config.yaml (project settings) and .env (model secrets)."""
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+import yaml
+from dotenv import dotenv_values
+from pydantic import BaseModel, Field
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+class AppConfig(BaseModel):
+    """HTTP server and CORS configuration."""
+
+    name: str = "DOC2Drill"
+    backend_host: str = "127.0.0.1"
+    backend_port: int = 8000
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
+    )
+
+
+class DatabaseConfig(BaseModel):
+    """SQLite database configuration."""
+
+    sqlite_path: str = "backend/data/doc2drill.db"
+
+    def resolve_path(self, root: Path = PROJECT_ROOT) -> Path:
+        """Resolve sqlite_path relative to the project root."""
+        p = Path(self.sqlite_path)
+        return p if p.is_absolute() else root / p
+
+
+class DocumentsConfig(BaseModel):
+    """Document upload constraints."""
+
+    max_conversation_chars: int = 10_000
+    allowed_extensions: list[str] = Field(default_factory=lambda: [".txt", ".md"])
+
+
+class LLMRuntimeConfig(BaseModel):
+    """Non-secret LLM runtime parameters."""
+
+    request_timeout_sec: float = 120.0
+    structured_max_retries: int = 2
+    qa_temperature: float = 0.3
+    structured_temperature: float = 0.2
+    grading_temperature: float = 0.1
+
+
+class GradingWorkerConfig(BaseModel):
+    """Background grading worker parameters."""
+
+    poll_interval_sec: float = 1.0
+    max_auto_retries: int = 1
+
+
+class ProjectConfig(BaseModel):
+    """Top-level configuration loaded from config.yaml."""
+
+    app: AppConfig = Field(default_factory=AppConfig)
+    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    documents: DocumentsConfig = Field(default_factory=DocumentsConfig)
+    llm: LLMRuntimeConfig = Field(default_factory=LLMRuntimeConfig)
+    grading_worker: GradingWorkerConfig = Field(default_factory=GradingWorkerConfig)
+
+
+class ModelEnvConfig(BaseModel):
+    """Model connection values loaded from .env and process environment."""
+
+    base_url: str
+    api_key: str
+    default_model: str
+    agent1_model: Optional[str] = None
+    agent2_model: Optional[str] = None
+    agent3_model: Optional[str] = None
+
+
+@lru_cache(maxsize=1)
+def get_project_config() -> ProjectConfig:
+    """Load and cache project configuration from root config.yaml."""
+    config_file = PROJECT_ROOT / "config.yaml"
+    if not config_file.exists():
+        return ProjectConfig()
+    raw = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
+    return ProjectConfig.model_validate(raw)
+
+
+def _read_env_value(key: str, file_values: dict[str, Optional[str]]) -> str:
+    val = os.environ.get(key)
+    if val is not None and val.strip():
+        return val.strip()
+    file_val = file_values.get(key)
+    return file_val.strip() if file_val else ""
+
+
+def get_model_env_config() -> ModelEnvConfig:
+    """Read model connection settings from environment variables and root .env."""
+    env_file = PROJECT_ROOT / ".env"
+    file_values = dotenv_values(env_file) if env_file.exists() else {}
+    return ModelEnvConfig(
+        base_url=_read_env_value("LLM_BASE_URL", file_values)
+        or "https://api.openai.com/v1",
+        api_key=_read_env_value("LLM_API_KEY", file_values),
+        default_model=_read_env_value("LLM_DEFAULT_MODEL", file_values),
+        agent1_model=_read_env_value("LLM_AGENT1_MODEL", file_values) or None,
+        agent2_model=_read_env_value("LLM_AGENT2_MODEL", file_values) or None,
+        agent3_model=_read_env_value("LLM_AGENT3_MODEL", file_values) or None,
+    )
