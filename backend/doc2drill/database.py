@@ -52,6 +52,9 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
+    planning_status TEXT NOT NULL DEFAULT 'idle',
+    planning_error TEXT,
+    planning_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -157,6 +160,7 @@ CREATE TABLE IF NOT EXISTS questions (
     options TEXT,
     correct_answer TEXT NOT NULL,
     answer_hint TEXT NOT NULL,
+    rubric_points TEXT,
     sort_order INTEGER NOT NULL,
     FOREIGN KEY (quiz_set_id) REFERENCES quiz_sets(id) ON DELETE CASCADE
 );
@@ -167,9 +171,12 @@ CREATE TABLE IF NOT EXISTS question_attempts (
     quiz_set_id TEXT NOT NULL,
     user_answer TEXT,
     grading_status TEXT NOT NULL DEFAULT 'unanswered',
+    grading_source TEXT NOT NULL DEFAULT 'llm',
     verdict TEXT,
     score INTEGER,
     explanation TEXT,
+    hit_points TEXT,
+    missed_points TEXT,
     error_message TEXT,
     submitted_at TEXT,
     graded_at TEXT,
@@ -186,6 +193,20 @@ CREATE TABLE IF NOT EXISTS grading_jobs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (attempt_id) REFERENCES question_attempts(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS llm_usage_logs (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    quiz_set_id TEXT,
+    agent_role TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost REAL NOT NULL DEFAULT 0.0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -206,6 +227,13 @@ async def init_db() -> None:
     async with get_connection() as conn:
         await conn.executescript(SCHEMA_SQL)
         await _ensure_column(
+            conn, "conversations", "planning_status", "TEXT NOT NULL DEFAULT 'idle'"
+        )
+        await _ensure_column(conn, "conversations", "planning_error", "TEXT")
+        await _ensure_column(
+            conn, "conversations", "planning_version", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(
             conn, "documents", "doc_role", "TEXT NOT NULL DEFAULT 'study_material'"
         )
         await _ensure_column(conn, "documents", "doc_summary", "TEXT")
@@ -222,6 +250,12 @@ async def init_db() -> None:
             conn, "quiz_sets", "total_batches", "INTEGER NOT NULL DEFAULT 0"
         )
         await _ensure_column(conn, "questions", "batch_id", "TEXT")
+        await _ensure_column(conn, "questions", "rubric_points", "TEXT")
+        await _ensure_column(
+            conn, "question_attempts", "grading_source", "TEXT NOT NULL DEFAULT 'llm'"
+        )
+        await _ensure_column(conn, "question_attempts", "hit_points", "TEXT")
+        await _ensure_column(conn, "question_attempts", "missed_points", "TEXT")
 
         # Recover grading jobs interrupted mid-flight on previous shutdown.
         await conn.execute(
@@ -253,6 +287,13 @@ async def init_db() -> None:
             UPDATE quiz_sets
             SET status = 'partial_failed', error_message = '服务重启中断，可点击继续生成断点续传'
             WHERE status = 'generating'
+            """
+        )
+        await conn.execute(
+            """
+            UPDATE conversations
+            SET planning_status = 'failed', planning_error = '服务重启中断，请点击重新规划'
+            WHERE planning_status = 'planning'
             """
         )
         await conn.commit()

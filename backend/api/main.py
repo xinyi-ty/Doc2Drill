@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from api.grading_worker import grading_worker
-from api.routers import chat, conversations, quiz_sets, settings
+from api.routers import chat, conversations, quiz_sets, review, settings
 from doc2drill.config import get_project_config
 from doc2drill.database import init_db
 from doc2drill.exceptions import (
@@ -74,3 +74,4 @@ app.include_router(settings.router, prefix="/api", tags=["settings"])
 app.include_router(conversations.router, prefix="/api", tags=["conversations"])
 app.include_router(chat.router, prefix="/api", tags=["chat"])
 app.include_router(quiz_sets.router, prefix="/api", tags=["quiz_sets"])
+app.include_router(review.router, prefix="/api", tags=["review"])

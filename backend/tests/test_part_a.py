@@ -10,6 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from api.main import app
+from api.planning_service import _planning_tasks
 from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.grader import GradingOutput
 from doc2drill.agents.planner import (
@@ -95,9 +96,15 @@ async def test_document_upload_limits_and_replan(
         )
         assert up_res.status_code == 200
         data = up_res.json()
+        assert data["planning_status"] == "planning"
         assert len(data["documents"]) == 1
-        assert len(data["modules"]) == 2
         doc_id = data["documents"][0]["id"]
+        if _planning_tasks:
+            await asyncio.gather(*list(_planning_tasks))
+
+    detail_res = await client.get(f"/api/conversations/{conv_id}/detail")
+    assert detail_res.json()["conversation"]["planning_status"] == "ready"
+    assert len(detail_res.json()["modules"]) == 2
 
     # Deleting the only document clears modules without needing an LLM call.
     del_res = await client.delete(f"/api/conversations/{conv_id}/documents/{doc_id}")
@@ -131,7 +138,12 @@ async def test_chat_quiz_generation_and_async_grading(
             f"/api/conversations/{conv_id}/documents",
             data={"filename": "notes.md", "content": "TCP 三次握手用于建立可靠连接。"},
         )
-        module_id = up_res.json()["modules"][0]["id"]
+        assert up_res.status_code == 200
+        if _planning_tasks:
+            await asyncio.gather(*list(_planning_tasks))
+
+    detail_res = await client.get(f"/api/conversations/{conv_id}/detail")
+    module_id = detail_res.json()["modules"][0]["id"]
 
     quiz_decision = ChatRouteDecision(
         intent="generate_quiz",
@@ -189,12 +201,22 @@ async def test_chat_quiz_generation_and_async_grading(
     qs_data = qs_res.json()
     assert qs_data["quiz_set"]["status"] == "ready"
     assert len(qs_data["questions"]) == 2
-    q_id = qs_data["questions"][0]["id"]
+    choice_q_id = qs_data["questions"][0]["id"]
+    short_q_id = qs_data["questions"][1]["id"]
 
-    # Submit answer returns queued immediately.
-    sub_res = await client.post(
-        f"/api/quiz-sets/{quiz_set_id}/questions/{q_id}/submit",
+    # Correct choice grades locally with 0 API delay.
+    choice_sub = await client.post(
+        f"/api/quiz-sets/{quiz_set_id}/questions/{choice_q_id}/submit",
         json={"user_answer": "C"},
+    )
+    assert choice_sub.status_code == 200
+    assert choice_sub.json()["grading_status"] == "graded"
+    assert choice_sub.json()["verdict"] == "correct"
+
+    # Short-answer submission returns queued immediately for async worker grading.
+    sub_res = await client.post(
+        f"/api/quiz-sets/{quiz_set_id}/questions/{short_q_id}/submit",
+        json={"user_answer": "同步序列号并确认收发能力"},
     )
     assert sub_res.status_code == 200
     assert sub_res.json()["grading_status"] == "queued"
@@ -207,7 +229,7 @@ async def test_chat_quiz_generation_and_async_grading(
         "api.grading_worker.grade_attempt",
         new=AsyncMock(
             return_value=GradingOutput(
-                verdict="correct", score=100, explanation="回答正确，TCP 使用三次握手。"
+                verdict="correct", score=100, explanation="回答正确，要点完整。"
             )
         ),
     ):
@@ -215,7 +237,7 @@ async def test_chat_quiz_generation_and_async_grading(
         assert processed is True
 
     qs_after = await client.get(f"/api/quiz-sets/{quiz_set_id}")
-    attempt = qs_after.json()["questions"][0]["attempt"]
+    attempt = qs_after.json()["questions"][1]["attempt"]
     assert attempt["grading_status"] == "graded"
     assert attempt["verdict"] == "correct"
     assert attempt["score"] == 100

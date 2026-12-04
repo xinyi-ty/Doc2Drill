@@ -1,23 +1,30 @@
-"""Quiz set retrieval, non-blocking answer submission, and grading retry."""
+"""Quiz set retrieval, differentiated answer submission, resume, and Markdown export."""
 
 import json
 import uuid
+from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
 from loguru import logger
 
 from api.grading_worker import grading_worker
 from api.models import (
+    LocalExportResponse,
     QuestionAttemptResponse,
     QuestionDetailResponse,
     QuizSetDetailResponse,
     QuizSetSummaryResponse,
+    RubricPointResponse,
     SubmitAnswerRequest,
     SubmitAnswerResponse,
 )
 from api.quiz_service import spawn_quiz_resume
+from doc2drill.agents.grader import try_local_grade
+from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, InvalidInputError, NotFoundError
+from doc2drill.exporter import build_quiz_set_markdown
 
 router = APIRouter()
 
@@ -41,10 +48,10 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
             q_cur = await conn.execute(
                 """
                 SELECT q.id, q.quiz_set_id, q.module_id, q.module_title, q.question_type,
-                       q.stem, q.options, q.correct_answer, q.answer_hint, q.sort_order,
-                       a.id AS attempt_id, a.user_answer, a.grading_status, a.verdict,
-                       a.score, a.explanation, a.error_message AS attempt_error,
-                       a.submitted_at, a.graded_at
+                       q.stem, q.options, q.correct_answer, q.answer_hint, q.rubric_points, q.sort_order,
+                       a.id AS attempt_id, a.user_answer, a.grading_status, a.grading_source,
+                       a.verdict, a.score, a.explanation, a.hit_points, a.missed_points,
+                       a.error_message AS attempt_error, a.submitted_at, a.graded_at
                 FROM questions q
                 LEFT JOIN question_attempts a ON a.question_id = q.id
                 WHERE q.quiz_set_id = ?
@@ -63,12 +70,22 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
                 if r["user_answer"] is not None
                 else None,
                 grading_status=r["grading_status"] or "unanswered",
+                grading_source=r["grading_source"] or "llm",
                 verdict=r["verdict"],
                 score=r["score"],
                 explanation=r["explanation"],
+                hit_points=json.loads(r["hit_points"]) if r["hit_points"] else [],
+                missed_points=json.loads(r["missed_points"])
+                if r["missed_points"]
+                else [],
                 error_message=r["attempt_error"],
                 submitted_at=r["submitted_at"],
                 graded_at=r["graded_at"],
+            )
+            rubric = (
+                [RubricPointResponse(**rp) for rp in json.loads(r["rubric_points"])]
+                if r["rubric_points"]
+                else None
             )
             questions.append(
                 QuestionDetailResponse(
@@ -81,6 +98,7 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
                     options=json.loads(r["options"]) if r["options"] else None,
                     correct_answer=json.loads(r["correct_answer"]),
                     answer_hint=r["answer_hint"],
+                    rubric_points=rubric,
                     sort_order=r["sort_order"],
                     attempt=attempt,
                 )
@@ -106,31 +124,111 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
 async def submit_answer(
     quiz_set_id: str, question_id: str, payload: SubmitAnswerRequest
 ) -> SubmitAnswerResponse:
-    """Persist user answer immediately and enqueue an async grading job."""
+    """Persist user answer with differentiated local rule check and async Agent 3 dispatch."""
     try:
         now = utc_now_iso()
         serialized_answer = json.dumps(payload.user_answer, ensure_ascii=False)
         async with get_connection() as conn:
             cur = await conn.execute(
                 """
-                SELECT id FROM question_attempts
-                WHERE question_id = ? AND quiz_set_id = ?
+                SELECT a.id AS attempt_id, q.question_type, q.correct_answer
+                FROM question_attempts a
+                JOIN questions q ON q.id = a.question_id
+                WHERE a.question_id = ? AND a.quiz_set_id = ?
                 """,
                 (question_id, quiz_set_id),
             )
-            attempt = await cur.fetchone()
-            if not attempt:
+            row = await cur.fetchone()
+            if not row:
                 raise NotFoundError("题目记录不存在")
 
-            attempt_id = attempt["id"]
+            attempt_id = row["attempt_id"]
+            q_type = row["question_type"]
+            correct_answer = json.loads(row["correct_answer"])
+            local_result = try_local_grade(q_type, correct_answer, payload.user_answer)
+
+            if local_result is not None and local_result[0] is True:
+                # Zero-cost local match for correct choice or exact fill_blank.
+                await conn.execute(
+                    """
+                    UPDATE question_attempts
+                    SET user_answer = ?,
+                        grading_status = 'graded',
+                        grading_source = 'local_rule',
+                        verdict = 'correct',
+                        score = 100,
+                        explanation = ?,
+                        hit_points = NULL,
+                        missed_points = NULL,
+                        error_message = NULL,
+                        submitted_at = ?,
+                        graded_at = ?
+                    WHERE id = ?
+                    """,
+                    (serialized_answer, local_result[1], now, now, attempt_id),
+                )
+                await conn.commit()
+                return SubmitAnswerResponse(
+                    question_id=question_id,
+                    grading_status="graded",
+                    grading_source="local_rule",
+                    verdict="correct",
+                    score=100,
+                    explanation=local_result[1],
+                    submitted_at=now,
+                )
+
+            if local_result is not None and local_result[0] is False:
+                # Choice mismatch: immediately mark incorrect and auto-enqueue Agent 3 explanation.
+                await conn.execute(
+                    """
+                    UPDATE question_attempts
+                    SET user_answer = ?,
+                        grading_status = 'queued',
+                        grading_source = 'local_rule',
+                        verdict = 'incorrect',
+                        score = 0,
+                        explanation = ?,
+                        hit_points = NULL,
+                        missed_points = NULL,
+                        error_message = NULL,
+                        submitted_at = ?,
+                        graded_at = NULL
+                    WHERE id = ?
+                    """,
+                    (serialized_answer, local_result[1], now, attempt_id),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO grading_jobs (id, attempt_id, question_id, status, retry_count, created_at, updated_at)
+                    VALUES (?, ?, ?, 'queued', 0, ?, ?)
+                    """,
+                    (str(uuid.uuid4()), attempt_id, question_id, now, now),
+                )
+                await conn.commit()
+                grading_worker.notify()
+                return SubmitAnswerResponse(
+                    question_id=question_id,
+                    grading_status="queued",
+                    grading_source="local_rule",
+                    verdict="incorrect",
+                    score=0,
+                    explanation=local_result[1],
+                    submitted_at=now,
+                )
+
+            # Non-exact fill_blank or short_answer: enqueue full Agent 3 grading.
             await conn.execute(
                 """
                 UPDATE question_attempts
                 SET user_answer = ?,
                     grading_status = 'queued',
+                    grading_source = 'llm',
                     verdict = NULL,
                     score = NULL,
                     explanation = NULL,
+                    hit_points = NULL,
+                    missed_points = NULL,
                     error_message = NULL,
                     submitted_at = ?,
                     graded_at = NULL
@@ -151,6 +249,7 @@ async def submit_answer(
         return SubmitAnswerResponse(
             question_id=question_id,
             grading_status="queued",
+            grading_source="llm",
             submitted_at=now,
         )
     except HTTPException:
@@ -160,6 +259,65 @@ async def submit_answer(
     except Exception as exc:
         logger.exception(f"Failed to submit answer: {exc}")
         raise HTTPException(status_code=500, detail="提交作答失败")
+
+
+@router.post(
+    "/quiz-sets/{quiz_set_id}/questions/{question_id}/explain",
+    response_model=SubmitAnswerResponse,
+)
+async def explain_question(quiz_set_id: str, question_id: str) -> SubmitAnswerResponse:
+    """On-demand async Agent 3 explanation for a locally graded question."""
+    try:
+        now = utc_now_iso()
+        async with get_connection() as conn:
+            attempt = await (
+                await conn.execute(
+                    """
+                    SELECT id, grading_status, verdict, score, submitted_at
+                    FROM question_attempts
+                    WHERE question_id = ? AND quiz_set_id = ?
+                    """,
+                    (question_id, quiz_set_id),
+                )
+            ).fetchone()
+            if not attempt:
+                raise NotFoundError("题目记录不存在")
+            if attempt["grading_status"] == "unanswered":
+                raise InvalidInputError("请先作答后再生成解析")
+
+            await conn.execute(
+                """
+                UPDATE question_attempts
+                SET grading_status = 'queued', error_message = NULL
+                WHERE id = ?
+                """,
+                (attempt["id"],),
+            )
+            await conn.execute(
+                """
+                INSERT INTO grading_jobs (id, attempt_id, question_id, status, retry_count, created_at, updated_at)
+                VALUES (?, ?, ?, 'queued', 0, ?, ?)
+                """,
+                (str(uuid.uuid4()), attempt["id"], question_id, now, now),
+            )
+            await conn.commit()
+
+        grading_worker.notify()
+        return SubmitAnswerResponse(
+            question_id=question_id,
+            grading_status="queued",
+            grading_source="llm",
+            verdict=attempt["verdict"],
+            score=attempt["score"],
+            submitted_at=attempt["submitted_at"] or now,
+        )
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to trigger explanation: {exc}")
+        raise HTTPException(status_code=500, detail="请求生成解析失败")
 
 
 @router.post(
@@ -277,3 +435,48 @@ async def resume_quiz_set(quiz_set_id: str) -> QuizSetSummaryResponse:
     except Exception as exc:
         logger.exception(f"Failed to resume quiz set {quiz_set_id}: {exc}")
         raise HTTPException(status_code=500, detail="断点续传失败")
+
+
+@router.get("/quiz-sets/{quiz_set_id}/export")
+async def export_quiz_set_markdown(
+    quiz_set_id: str, scope: str = Query("all", pattern="^(all|wrong)$")
+) -> Response:
+    """Download quiz set questions or wrong questions as a Markdown file."""
+    try:
+        md_content, filename, _ = await build_quiz_set_markdown(quiz_set_id, scope)
+        encoded = quote(filename)
+        return Response(
+            content=md_content.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+        )
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to export quiz set {quiz_set_id}: {exc}")
+        raise HTTPException(status_code=500, detail="导出 Markdown 失败")
+
+
+@router.post("/quiz-sets/{quiz_set_id}/export-local", response_model=LocalExportResponse)
+async def export_quiz_set_local(
+    quiz_set_id: str, scope: str = Query("all", pattern="^(all|wrong)$")
+) -> LocalExportResponse:
+    """Save quiz set Markdown file to the configured local export directory."""
+    try:
+        md_content, filename, count = await build_quiz_set_markdown(quiz_set_id, scope)
+        export_dir = get_project_config().export.resolve_dir()
+        export_dir.mkdir(parents=True, exist_ok=True)
+        target_path = export_dir / filename
+        target_path.write_text(md_content, encoding="utf-8")
+        return LocalExportResponse(
+            file_path=str(target_path), filename=filename, question_count=count
+        )
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to save local export for {quiz_set_id}: {exc}")
+        raise HTTPException(status_code=500, detail="保存本地 Markdown 失败")

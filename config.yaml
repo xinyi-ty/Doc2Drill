@@ -19,12 +19,15 @@ documents:
     - .pptx
   chunk_size_chars: 4000
   chunk_overlap_chars: 300
+  max_concurrent_summaries: 4
 
 quiz_generation:
   min_questions: 1
   max_questions: 200
   batch_size: 8
   max_concurrent_batches: 3
+  batch_max_retries: 2
+  batch_retry_base_delay_sec: 2.0
   dedup_similarity_threshold: 0.78
   max_gap_fill_rounds: 2
 
@@ -37,4 +40,15 @@ llm:
 
 grading_worker:
   poll_interval_sec: 1.0
-  max_auto_retries: 1
+  worker_concurrency: 3
+  max_auto_retries: 3
+  retry_base_delay_sec: 2.0
+
+export:
+  local_dir: exports
+
+pricing:
+  default_input_per_1m: 1.0
+  default_cached_input_per_1m: 0.1
+  default_output_per_1m: 2.0
+  models: {}

@@ -8,6 +8,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from api.main import app
+from api.planning_service import _planning_tasks
 from api.quiz_service import _background_tasks
 from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.planner import (
@@ -93,7 +94,11 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
             data={"doc_role": "study_material"},
         )
         assert up_study.status_code == 200
-        module_id = up_study.json()["modules"][0]["id"]
+        if _planning_tasks:
+            await asyncio.gather(*list(_planning_tasks))
+        detail_study = (await client.get(f"/api/conversations/{conv_id}/detail")).json()
+        assert detail_study["conversation"]["planning_status"] == "ready"
+        module_id = detail_study["modules"][0]["id"]
 
         up_ref = await client.post(
             f"/api/conversations/{conv_id}/documents",
@@ -101,7 +106,10 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
             data={"doc_role": "reference_bank"},
         )
         assert up_ref.status_code == 200
-        assert up_ref.json()["reference_profile"]["style_summary"] == "偏重概念辨析与数字细节"
+        if _planning_tasks:
+            await asyncio.gather(*list(_planning_tasks))
+        detail_ref = (await client.get(f"/api/conversations/{conv_id}/detail")).json()
+        assert detail_ref["reference_profile"]["style_summary"] == "偏重概念辨析与数字细节"
 
     # Dispatch 10 questions (splits into 2 batches since batch_size=8).
     decision = ChatRouteDecision(
@@ -136,8 +144,9 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
     async def _mock_gen(**kwargs):
         call_counter["n"] += 1
         alloc: ModuleAllocation = kwargs["allocation"]
-        if call_counter["n"] == 2:
-            raise RuntimeError("Simulated transient failure on batch 2")
+        # Fail persistently on batch 2 (exceeds batch_max_retries=2) so partial_failed is triggered.
+        if alloc.total == 2:
+            raise RuntimeError("Simulated persistent failure on batch 2")
         return [
             GeneratedQuestion(
                 question_type="single_choice",
@@ -152,6 +161,7 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
     with (
         patch("api.routers.chat.route_chat_message", new=AsyncMock(return_value=decision)),
         patch("api.quiz_service.generate_module_questions", side_effect=_mock_gen),
+        patch("api.quiz_service.asyncio.sleep", new=AsyncMock()),
     ):
         chat_res = await client.post(
             f"/api/conversations/{conv_id}/chat",

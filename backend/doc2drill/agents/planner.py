@@ -117,6 +117,74 @@ class ChatRouteDecision(BaseModel):
         return self
 
 
+async def summarize_pending_chunks_for_conversation(conversation_id: str) -> None:
+    """Stage 1 (Map): concurrently summarize all un-summarized study chunks across documents."""
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT c.id, c.document_id, d.filename, c.chunk_index, c.heading_path,
+                   c.content_text, c.chunk_summary
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.conversation_id = ? AND d.doc_role = 'study_material'
+              AND (c.chunk_summary IS NULL OR c.chunk_summary = '')
+            ORDER BY d.created_at ASC, c.chunk_index ASC
+            """,
+            (conversation_id,),
+        )
+        pending_chunks = [dict(r) for r in await cur.fetchall()]
+
+    if not pending_chunks:
+        return
+
+    max_conc = get_project_config().documents.max_concurrent_summaries
+    sem = asyncio.Semaphore(max(1, max_conc))
+
+    async def _summarize_one(chunk: dict[str, Any]) -> tuple[str, str, str]:
+        async with sem:
+            system_prompt = (
+                "你是文档知识提炼助手。请阅读以下学习资料切片，"
+                "用 150 字以内提炼出核心概念、关键术语、公式或结论要点。"
+            )
+            user_prompt = (
+                f"【文件】{chunk['filename']}\n"
+                f"【章节路径】{chunk['heading_path'] or '正文'}\n\n"
+                f"{chunk['content_text']}"
+            )
+            res = await call_llm_structured(
+                system_prompt,
+                user_prompt,
+                ChunkSummaryOutput,
+                role="agent1",
+                max_tokens=512,
+                usage_context={"conversation_id": conversation_id},
+            )
+            return chunk["id"], chunk["document_id"], res.summary
+
+    results = await asyncio.gather(*[_summarize_one(c) for c in pending_chunks])
+    touched_doc_ids = list(dict.fromkeys(doc_id for _, doc_id, _ in results))
+
+    async with get_connection() as conn:
+        for chunk_id, _, summary in results:
+            await conn.execute(
+                "UPDATE document_chunks SET chunk_summary = ? WHERE id = ?",
+                (summary, chunk_id),
+            )
+        for doc_id in touched_doc_ids:
+            sum_cur = await conn.execute(
+                "SELECT chunk_summary FROM document_chunks WHERE document_id = ? ORDER BY chunk_index ASC",
+                (doc_id,),
+            )
+            doc_summary = "\n".join(
+                f"- {r['chunk_summary']}" for r in await sum_cur.fetchall() if r["chunk_summary"]
+            )
+            await conn.execute(
+                "UPDATE documents SET doc_summary = ? WHERE id = ?",
+                (doc_summary, doc_id),
+            )
+        await conn.commit()
+
+
 async def summarize_document_chunks(document_id: str, filename: str) -> None:
     """Stage 1 (Map): summarize each un-summarized chunk of a newly uploaded document."""
     async with get_connection() as conn:
@@ -226,7 +294,12 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
     user_prompt = "以下是全量资料的切片考点地图：\n\n" + "\n".join(chunk_map_lines)
 
     plan = await call_llm_structured(
-        system_prompt, user_prompt, ModulePlanOutput, role="agent1", max_tokens=4096
+        system_prompt,
+        user_prompt,
+        ModulePlanOutput,
+        role="agent1",
+        max_tokens=4096,
+        usage_context={"conversation_id": conversation_id},
     )
 
     now = utc_now_iso()
@@ -319,7 +392,12 @@ async def extract_reference_profile(conversation_id: str) -> Optional[dict[str, 
         "提炼出题风格（提问方式、干扰项特征、难度档位）、已有考点清单以及最多 50 条代表性原题题干。"
     )
     profile = await call_llm_structured(
-        system_prompt, combined_ref, ReferenceProfileOutput, role="agent1", max_tokens=4096
+        system_prompt,
+        combined_ref,
+        ReferenceProfileOutput,
+        role="agent1",
+        max_tokens=4096,
+        usage_context={"conversation_id": conversation_id},
     )
 
     now = utc_now_iso()
@@ -422,5 +500,10 @@ async def route_chat_message(
     )
 
     return await call_llm_structured(
-        system_prompt, user_prompt, ChatRouteDecision, role="agent1", max_tokens=4096
+        system_prompt,
+        user_prompt,
+        ChatRouteDecision,
+        role="agent1",
+        max_tokens=4096,
+        usage_context={"conversation_id": conversation_id},
     )

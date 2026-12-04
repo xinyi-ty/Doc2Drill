@@ -16,6 +16,7 @@ venv/
 *.sqlite
 *.sqlite3
 backend/data/
+exports/
 
 # Node / Frontend
 frontend/node_modules/
@@ -33,3 +34,4 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+test_materials

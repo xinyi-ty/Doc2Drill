@@ -6,11 +6,14 @@ import type {
   DocumentItem,
   DocumentRole,
   KnowledgeModule,
+  LocalExportResponse,
   QuizSetDetail,
   QuizSetSummary,
   ReferenceProfile,
+  ReviewResponse,
   SettingsResponse,
   SubmitAnswerResponse,
+  UsageSummary,
 } from '@/lib/types/api'
 
 export const settingsApi = {
@@ -50,6 +53,12 @@ export const conversationsApi = {
         reference_profile: ReferenceProfile | null
       }>(`/conversations/${conversationId}/documents/${docId}`)
     ).data,
+  replan: async (conversationId: string) =>
+    (
+      await apiClient.post<{ planning_status: string }>(
+        `/conversations/${conversationId}/replan`
+      )
+    ).data,
 }
 
 export const chatApi = {
@@ -84,4 +93,37 @@ export const quizSetsApi = {
     ).data,
   resume: async (quizSetId: string) =>
     (await apiClient.post<QuizSetSummary>(`/quiz-sets/${quizSetId}/resume`)).data,
+  explain: async (quizSetId: string, questionId: string) =>
+    (
+      await apiClient.post<SubmitAnswerResponse>(
+        `/quiz-sets/${quizSetId}/questions/${questionId}/explain`
+      )
+    ).data,
+  exportLocal: async (quizSetId: string, scope: 'all' | 'wrong') =>
+    (
+      await apiClient.post<LocalExportResponse>(
+        `/quiz-sets/${quizSetId}/export-local`,
+        null,
+        { params: { scope } }
+      )
+    ).data,
+}
+
+export const reviewApi = {
+  usage: async (conversationId: string) =>
+    (
+      await apiClient.get<UsageSummary>(
+        `/conversations/${conversationId}/usage`
+      )
+    ).data,
+  review: async (
+    conversationId: string,
+    filters?: { module_title?: string; question_type?: string }
+  ) =>
+    (
+      await apiClient.get<ReviewResponse>(
+        `/conversations/${conversationId}/review`,
+        { params: filters }
+      )
+    ).data,
 }

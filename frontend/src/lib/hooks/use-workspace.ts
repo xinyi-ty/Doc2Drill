@@ -5,6 +5,7 @@ import {
   chatApi,
   conversationsApi,
   quizSetsApi,
+  reviewApi,
   settingsApi,
 } from '@/lib/api/endpoints'
 import { QUERY_KEYS } from '@/lib/api/query-keys'
@@ -30,10 +31,12 @@ export function useConversationDetail(conversationId: string | null) {
     queryFn: () => conversationsApi.detail(conversationId!),
     enabled: !!conversationId,
     refetchInterval: (query) => {
-      const hasGenerating = query.state.data?.quiz_sets.some(
+      const data = query.state.data
+      const isPlanning = data?.conversation.planning_status === 'planning'
+      const hasGenerating = data?.quiz_sets.some(
         (qs) => qs.status === 'generating'
       )
-      return hasGenerating ? 2000 : false
+      return isPlanning || hasGenerating ? 2000 : false
     },
   })
 }
@@ -98,8 +101,8 @@ export function useUploadDocuments(conversationId: string | null) {
       }
       toast.success(
         docRole === 'reference_bank'
-          ? '参考题库已上传并完成风格提炼'
-          : '资料已上传并完成两阶段模块规划'
+          ? '参考题库已上传，正在后台提炼风格'
+          : '资料已入库，Agent 1 正在后台规划模块'
       )
     },
     onError: (err: unknown) => {
@@ -121,10 +124,31 @@ export function useDeleteDocument(conversationId: string | null) {
           queryKey: QUERY_KEYS.conversationDetail(conversationId),
         })
       }
-      toast.success('资料已删除，知识模块已更新')
+      toast.success('资料已删除')
     },
     onError: (err: unknown) => {
       toast.error(getApiErrorMessage(err, '删除资料失败'))
+    },
+  })
+}
+
+export function useReplanModules(conversationId: string | null) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: () => {
+      if (!conversationId) throw new Error('对话无效')
+      return conversationsApi.replan(conversationId)
+    },
+    onSuccess: () => {
+      if (conversationId) {
+        queryClient.invalidateQueries({
+          queryKey: QUERY_KEYS.conversationDetail(conversationId),
+        })
+      }
+      toast.success('已触发后台重新规划模块')
+    },
+    onError: (err: unknown) => {
+      toast.error(getApiErrorMessage(err, '重新规划失败'))
     },
   })
 }
@@ -232,5 +256,58 @@ export function useResumeQuizSet(conversationId: string | null) {
     onError: (err: unknown) => {
       toast.error(getApiErrorMessage(err, '继续生成失败'))
     },
+  })
+}
+
+export function useExplainQuestion(quizSetId: string | null) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (questionId: string) => {
+      if (!quizSetId) throw new Error('题集无效')
+      return quizSetsApi.explain(quizSetId, questionId)
+    },
+    onSuccess: () => {
+      if (quizSetId) {
+        queryClient.invalidateQueries({ queryKey: QUERY_KEYS.quizSet(quizSetId) })
+      }
+      toast.success('已加入后台解析队列')
+    },
+    onError: (err: unknown) => {
+      toast.error(getApiErrorMessage(err, '生成解析失败'))
+    },
+  })
+}
+
+export function useExportLocal(quizSetId: string | null) {
+  return useMutation({
+    mutationFn: (scope: 'all' | 'wrong') => {
+      if (!quizSetId) throw new Error('题集无效')
+      return quizSetsApi.exportLocal(quizSetId, scope)
+    },
+    onSuccess: (res) => {
+      toast.success(`已导出 ${res.question_count} 题至 ${res.file_path}`)
+    },
+    onError: (err: unknown) => {
+      toast.error(getApiErrorMessage(err, '本地导出失败'))
+    },
+  })
+}
+
+export function useConversationUsage(conversationId: string | null) {
+  return useQuery({
+    queryKey: QUERY_KEYS.conversationUsage(conversationId ?? ''),
+    queryFn: () => reviewApi.usage(conversationId!),
+    enabled: !!conversationId,
+  })
+}
+
+export function useConversationReview(
+  conversationId: string | null,
+  filters?: { module_title?: string; question_type?: string }
+) {
+  return useQuery({
+    queryKey: [...QUERY_KEYS.conversationReview(conversationId ?? ''), filters],
+    queryFn: () => reviewApi.review(conversationId!, filters),
+    enabled: !!conversationId,
   })
 }

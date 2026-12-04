@@ -2,9 +2,12 @@
 
 import json
 import re
+import time
+import uuid
 from dataclasses import dataclass
-from typing import Type, TypeVar
+from typing import Any, Optional, Type, TypeVar
 
+from loguru import logger
 from openai import (
     APIConnectionError,
     APIStatusError,
@@ -20,6 +23,7 @@ from openai import (
 from pydantic import BaseModel, ValidationError
 
 from doc2drill.config import get_model_env_config, get_project_config
+from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -89,6 +93,68 @@ async def get_llm_config(role: str = "default") -> ResolvedLLMConfig:
     )
 
 
+async def _record_usage(
+    role: str,
+    model: str,
+    usage: Any,
+    latency_ms: int,
+    usage_context: Optional[dict[str, Optional[str]]],
+) -> None:
+    """Persist token usage, cached_tokens, and estimated cost to llm_usage_logs."""
+    if usage is None:
+        return
+    try:
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        cached_tokens = int(getattr(usage, "prompt_cache_hit_tokens", 0) or 0)
+        details = getattr(usage, "prompt_tokens_details", None)
+        if cached_tokens == 0 and details is not None:
+            cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+
+        pricing = get_project_config().pricing
+        model_rates = pricing.models.get(model, {})
+        in_rate = model_rates.get("input_per_1m", pricing.default_input_per_1m)
+        cached_rate = model_rates.get(
+            "cached_input_per_1m", pricing.default_cached_input_per_1m
+        )
+        out_rate = model_rates.get("output_per_1m", pricing.default_output_per_1m)
+
+        uncached_input = max(0, prompt_tokens - cached_tokens)
+        estimated_cost = (
+            uncached_input * in_rate
+            + cached_tokens * cached_rate
+            + completion_tokens * out_rate
+        ) / 1_000_000.0
+
+        ctx = usage_context or {}
+        async with get_connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO llm_usage_logs
+                (id, conversation_id, quiz_set_id, agent_role, model,
+                 input_tokens, cached_tokens, output_tokens, estimated_cost,
+                 latency_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    ctx.get("conversation_id"),
+                    ctx.get("quiz_set_id"),
+                    role,
+                    model,
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    round(estimated_cost, 6),
+                    latency_ms,
+                    utc_now_iso(),
+                ),
+            )
+            await conn.commit()
+    except Exception as exc:
+        logger.warning(f"Failed to record LLM usage: {exc}")
+
+
 async def call_llm_text(
     system_prompt: str,
     user_prompt: str,
@@ -96,6 +162,7 @@ async def call_llm_text(
     role: str = "default",
     temperature: float = 0.3,
     max_tokens: int = 4096,
+    usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> str:
     """Invoke the configured chat completion endpoint and return plain text."""
     cfg = await get_llm_config(role)
@@ -104,6 +171,7 @@ async def call_llm_text(
         api_key=cfg.api_key, base_url=cfg.base_url, timeout=timeout_sec
     )
     try:
+        t0 = time.perf_counter()
         response = await client.chat.completions.create(
             model=cfg.model,
             messages=[
@@ -113,6 +181,8 @@ async def call_llm_text(
             temperature=temperature,
             max_tokens=max_tokens,
         )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        await _record_usage(role, cfg.model, response.usage, latency_ms, usage_context)
         content = response.choices[0].message.content or ""
         return THINK_TAG_RE.sub("", content).strip()
     except Doc2DrillError:
@@ -133,6 +203,7 @@ async def call_llm_structured(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     max_retries: int = 2,
+    usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> T:
     """Invoke the LLM and validate JSON output against a Pydantic v2 schema."""
     cfg = await get_llm_config(role)
@@ -157,11 +228,16 @@ async def call_llm_structured(
     try:
         for attempt in range(max_retries + 1):
             try:
+                t0 = time.perf_counter()
                 response = await client.chat.completions.create(
                     model=cfg.model,
                     messages=messages,  # type: ignore[arg-type]
                     temperature=temperature,
                     max_tokens=max_tokens,
+                )
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                await _record_usage(
+                    role, cfg.model, response.usage, latency_ms, usage_context
                 )
             except Doc2DrillError:
                 raise

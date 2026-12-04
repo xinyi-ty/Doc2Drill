@@ -15,12 +15,9 @@ from api.models import (
     QuizSetSummaryResponse,
     ReferenceProfileResponse,
 )
+from api.planning_service import spawn_planning
 from api.quiz_service import create_batches_for_plan, spawn_quiz_generation
-from doc2drill.agents.planner import (
-    extract_reference_profile,
-    replan_modules,
-    route_chat_message,
-)
+from doc2drill.agents.planner import route_chat_message
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, NotFoundError
 
@@ -35,7 +32,7 @@ async def send_chat_message(
     try:
         async with get_connection() as conn:
             conv_cur = await conn.execute(
-                "SELECT id, title FROM conversations WHERE id = ?",
+                "SELECT id, title, planning_status FROM conversations WHERE id = ?",
                 (conversation_id,),
             )
             conv_row = await conv_cur.fetchone()
@@ -79,10 +76,17 @@ async def send_chat_message(
                     (conversation_id, *decision.target_doc_ids),
                 )
                 await conn.commit()
-            if "study_material" in deleted_roles:
-                await replan_modules(conversation_id)
-            if "reference_bank" in deleted_roles:
-                await extract_reference_profile(conversation_id)
+            if deleted_roles:
+                await spawn_planning(
+                    conversation_id,
+                    plan_study=("study_material" in deleted_roles),
+                    plan_ref=("reference_bank" in deleted_roles),
+                )
+
+        if decision.intent == "generate_quiz" and conv_row["planning_status"] == "planning":
+            decision.intent = "qa"
+            decision.quiz_plan = None
+            decision.reply = "当前资料的知识模块正在后台规划整理中，请等待顶部状态栏规划完成后再发起出题。"
 
         if decision.intent == "generate_quiz" and decision.quiz_plan is not None:
             quiz_set_id = str(uuid.uuid4())
@@ -191,6 +195,16 @@ async def send_chat_message(
                 else None
             )
 
+            conv_status_row = await (
+                await conn.execute(
+                    "SELECT planning_status FROM conversations WHERE id = ?",
+                    (conversation_id,),
+                )
+            ).fetchone()
+            current_planning_status = (
+                conv_status_row["planning_status"] if conv_status_row else "idle"
+            )
+
         if quiz_set_id is not None and decision.quiz_plan is not None:
             spawn_quiz_generation(quiz_set_id, conversation_id, decision.quiz_plan)
 
@@ -215,6 +229,7 @@ async def send_chat_message(
             ),
             modules=modules,
             documents=docs,
+            planning_status=current_planning_status,
             reference_profile=ref_profile,
             quiz_set=quiz_set_summary,
         )

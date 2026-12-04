@@ -1,6 +1,7 @@
 'use client'
 
 import {
+  BarChart3,
   BookMarked,
   BookOpen,
   ChevronDown,
@@ -17,9 +18,11 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { CostReviewModal } from '@/components/review/CostReviewModal'
 import {
   useConversationDetail,
   useDeleteDocument,
+  useReplanModules,
   useResumeQuizSet,
   useSendChatMessage,
   useSettings,
@@ -41,6 +44,7 @@ export function ChatWorkspace({
   const { data: settings } = useSettings()
   const uploadDocs = useUploadDocuments(conversationId)
   const deleteDoc = useDeleteDocument(conversationId)
+  const replanModules = useReplanModules(conversationId)
   const sendMessage = useSendChatMessage(conversationId)
   const resumeQuiz = useResumeQuizSet(conversationId)
 
@@ -52,6 +56,7 @@ export function ChatWorkspace({
   } = useWorkspaceStore()
 
   const [input, setInput] = useState('')
+  const [reviewOpen, setReviewOpen] = useState(false)
   const studyFileInputRef = useRef<HTMLInputElement>(null)
   const refFileInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
@@ -123,22 +128,38 @@ export function ChatWorkspace({
                 {maxChars.toLocaleString()} 字 · {detail.modules.length} 个模块
               </span>
             )}
-          </div>
-          <button
-            type="button"
-            onClick={toggleModulesExpanded}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-200/60"
-          >
-            {isModulesExpanded ? (
-              <>
-                收起分批 <ChevronUp className="h-3.5 w-3.5" />
-              </>
-            ) : (
-              <>
-                展开分批 <ChevronDown className="h-3.5 w-3.5" />
-              </>
+            {detail?.conversation.planning_status === 'planning' && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                模块规划中...
+              </span>
             )}
-          </button>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setReviewOpen(true)}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              <BarChart3 className="h-3.5 w-3.5 text-teal-600" />
+              成本与复盘
+            </button>
+            <button
+              type="button"
+              onClick={toggleModulesExpanded}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-200/60"
+            >
+              {isModulesExpanded ? (
+                <>
+                  收起分批 <ChevronUp className="h-3.5 w-3.5" />
+                </>
+              ) : (
+                <>
+                  展开分批 <ChevronDown className="h-3.5 w-3.5" />
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {isModulesExpanded && detail && (
@@ -185,6 +206,23 @@ export function ChatWorkspace({
               <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-3 py-1.5 text-xs text-indigo-900">
                 <span className="font-medium">参考题库风格：</span>
                 {detail.reference_profile.style_summary}
+              </div>
+            )}
+
+            {detail.conversation.planning_status === 'failed' && (
+              <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700">
+                <span className="truncate">
+                  模块规划失败：{detail.conversation.planning_error || '未知错误'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => replanModules.mutate()}
+                  disabled={replanModules.isPending}
+                  className="inline-flex shrink-0 items-center gap-1 rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  重新规划
+                </button>
               </div>
             )}
 
@@ -403,6 +441,12 @@ export function ChatWorkspace({
           </button>
         </div>
       </footer>
+
+      <CostReviewModal
+        open={reviewOpen}
+        conversationId={conversationId}
+        onClose={() => setReviewOpen(false)}
+      />
     </section>
   )
 }

@@ -23,6 +23,8 @@ class ConversationResponse(BaseModel):
 
     id: str
     title: str
+    planning_status: Literal["idle", "planning", "ready", "failed"] = "idle"
+    planning_error: Optional[str] = None
     created_at: str
     updated_at: str
 
@@ -122,8 +124,16 @@ class ChatMessageResponse(BaseModel):
     assistant_message: MessageResponse
     modules: list[KnowledgeModuleResponse]
     documents: list[DocumentResponse]
+    planning_status: Literal["idle", "planning", "ready", "failed"] = "idle"
     reference_profile: Optional[ReferenceProfileResponse] = None
     quiz_set: Optional[QuizSetSummaryResponse] = None
+
+
+class RubricPointResponse(BaseModel):
+    """Structured scoring rubric item for short-answer questions."""
+
+    point: str
+    weight: int
 
 
 class QuestionAttemptResponse(BaseModel):
@@ -133,9 +143,12 @@ class QuestionAttemptResponse(BaseModel):
     question_id: str
     user_answer: Optional[Any] = None
     grading_status: Literal["unanswered", "queued", "grading", "graded", "failed"]
+    grading_source: Literal["local_rule", "llm"] = "llm"
     verdict: Optional[Literal["correct", "partial", "incorrect"]] = None
     score: Optional[int] = None
     explanation: Optional[str] = None
+    hit_points: list[str] = Field(default_factory=list)
+    missed_points: list[str] = Field(default_factory=list)
     error_message: Optional[str] = None
     submitted_at: Optional[str] = None
     graded_at: Optional[str] = None
@@ -155,6 +168,7 @@ class QuestionDetailResponse(BaseModel):
     options: Optional[list[str]] = None
     correct_answer: Any
     answer_hint: str
+    rubric_points: Optional[list[RubricPointResponse]] = None
     sort_order: int
     attempt: QuestionAttemptResponse
 
@@ -176,5 +190,77 @@ class SubmitAnswerResponse(BaseModel):
     """Immediate acknowledgment returned after persisting an answer."""
 
     question_id: str
-    grading_status: Literal["queued"]
+    grading_status: Literal["queued", "graded"]
+    grading_source: Literal["local_rule", "llm"] = "llm"
+    verdict: Optional[Literal["correct", "partial", "incorrect"]] = None
+    score: Optional[int] = None
+    explanation: Optional[str] = None
     submitted_at: str
+
+
+class RoleUsageItem(BaseModel):
+    """Aggregated token usage for a single agent role."""
+
+    agent_role: str
+    calls: int
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    estimated_cost: float
+
+
+class UsageSummaryResponse(BaseModel):
+    """Conversation-level token cost and cache hit rate statistics."""
+
+    conversation_id: str
+    total_calls: int
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    cache_hit_rate: float
+    estimated_cost: float
+    by_role: list[RoleUsageItem]
+
+
+class WrongQuestionItem(BaseModel):
+    """Wrong or partial question record for the review notebook."""
+
+    question_id: str
+    quiz_set_id: str
+    quiz_set_title: str
+    module_id: Optional[str] = None
+    module_title: str
+    question_type: str
+    stem: str
+    options: Optional[list[str]] = None
+    correct_answer: Any
+    user_answer: Optional[Any] = None
+    verdict: str
+    score: Optional[int] = None
+    explanation: Optional[str] = None
+
+
+class ModuleAccuracyItem(BaseModel):
+    """Per-module accuracy and average score statistics."""
+
+    module_title: str
+    answered_count: int
+    correct_count: int
+    accuracy: float
+    avg_score: float
+
+
+class ReviewResponse(BaseModel):
+    """Wrong-question notebook and module accuracy statistics."""
+
+    conversation_id: str
+    wrong_questions: list[WrongQuestionItem]
+    module_stats: list[ModuleAccuracyItem]
+
+
+class LocalExportResponse(BaseModel):
+    """Result after exporting a quiz set Markdown file to local directory."""
+
+    file_path: str
+    filename: str
+    question_count: int

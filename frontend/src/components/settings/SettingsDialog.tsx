@@ -59,6 +59,14 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
               </span>
             </div>
             <div className="flex justify-between gap-2">
+              <span className="text-slate-500">分角色模型路由</span>
+              <span className="font-mono text-[11px] text-slate-700">
+                A1: {settings?.agent1_model || '默认'} · A2:{' '}
+                {settings?.agent2_model || '默认'} · A3:{' '}
+                {settings?.agent3_model || '默认'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
               <span className="text-slate-500">单对话资料上限</span>
               <span className="font-mono text-slate-900">
                 {settings?.max_conversation_chars ?? 10000} 字

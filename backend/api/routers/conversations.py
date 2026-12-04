@@ -18,11 +18,7 @@ from api.models import (
     ReferenceProfileResponse,
     UpdateConversationRequest,
 )
-from doc2drill.agents.planner import (
-    extract_reference_profile,
-    replan_modules,
-    summarize_document_chunks,
-)
+from api.planning_service import spawn_planning
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, InvalidInputError, NotFoundError
@@ -35,7 +31,7 @@ router = APIRouter()
 async def _ensure_conversation_exists(conversation_id: str) -> dict:
     async with get_connection() as conn:
         cursor = await conn.execute(
-            "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
+            "SELECT id, title, planning_status, planning_error, created_at, updated_at FROM conversations WHERE id = ?",
             (conversation_id,),
         )
         row = await cursor.fetchone()
@@ -114,7 +110,7 @@ async def list_conversations() -> list[ConversationResponse]:
     try:
         async with get_connection() as conn:
             cursor = await conn.execute(
-                "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC"
+                "SELECT id, title, planning_status, planning_error, created_at, updated_at FROM conversations ORDER BY updated_at DESC"
             )
             rows = await cursor.fetchall()
         return [ConversationResponse(**dict(r)) for r in rows]
@@ -361,19 +357,11 @@ async def upload_document(
             )
             await conn.commit()
 
-        try:
-            if doc_role == "study_material":
-                for doc_id, doc_name in inserted_docs:
-                    await summarize_document_chunks(doc_id, doc_name)
-                await replan_modules(conversation_id)
-            else:
-                await extract_reference_profile(conversation_id)
-        except Exception:
-            async with get_connection() as conn:
-                for doc_id, _ in inserted_docs:
-                    await conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-                await conn.commit()
-            raise
+        await spawn_planning(
+            conversation_id,
+            plan_study=(doc_role == "study_material"),
+            plan_ref=(doc_role == "reference_bank"),
+        )
 
         docs, total_chars, modules, ref_profile = await _load_modules_and_docs(
             conversation_id
@@ -383,6 +371,8 @@ async def upload_document(
             "total_char_count": total_chars,
             "modules": [m.model_dump() for m in modules],
             "reference_profile": ref_profile.model_dump() if ref_profile else None,
+            "planning_status": "planning",
+            "planning_error": None,
         }
     except HTTPException:
         raise
@@ -419,16 +409,41 @@ async def delete_document(conversation_id: str, doc_id: str) -> dict:
 
             now = utc_now_iso()
             await conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-            await conn.execute(
-                "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                (now, conversation_id),
-            )
+            if remaining_after == 0 and doc_role == "study_material":
+                await conn.execute(
+                    "DELETE FROM knowledge_modules WHERE conversation_id = ?",
+                    (conversation_id,),
+                )
+                await conn.execute(
+                    "UPDATE conversations SET planning_status = 'idle', planning_error = NULL, planning_version = planning_version + 1, updated_at = ? WHERE id = ?",
+                    (now, conversation_id),
+                )
+            elif remaining_after == 0 and doc_role == "reference_bank":
+                await conn.execute(
+                    "DELETE FROM reference_profiles WHERE conversation_id = ?",
+                    (conversation_id,),
+                )
+                await conn.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (now, conversation_id),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (now, conversation_id),
+                )
             await conn.commit()
 
-        if doc_role == "study_material":
-            await replan_modules(conversation_id)
+        if remaining_after > 0:
+            await spawn_planning(
+                conversation_id,
+                plan_study=(doc_role == "study_material"),
+                plan_ref=(doc_role == "reference_bank"),
+            )
+            next_planning_status = "planning"
         else:
-            await extract_reference_profile(conversation_id)
+            conv_after = await _ensure_conversation_exists(conversation_id)
+            next_planning_status = conv_after["planning_status"]
 
         docs, total_chars, modules, ref_profile = await _load_modules_and_docs(
             conversation_id
@@ -438,6 +453,8 @@ async def delete_document(conversation_id: str, doc_id: str) -> dict:
             "total_char_count": total_chars,
             "modules": [m.model_dump() for m in modules],
             "reference_profile": ref_profile.model_dump() if ref_profile else None,
+            "planning_status": next_planning_status,
+            "planning_error": None,
         }
     except HTTPException:
         raise
@@ -446,3 +463,20 @@ async def delete_document(conversation_id: str, doc_id: str) -> dict:
     except Exception as exc:
         logger.exception(f"Failed to delete document: {exc}")
         raise HTTPException(status_code=500, detail="删除资料失败")
+
+
+@router.post("/conversations/{conversation_id}/replan")
+async def trigger_replan(conversation_id: str) -> dict[str, str]:
+    """Manually re-trigger background two-stage module planning for a conversation."""
+    try:
+        await _ensure_conversation_exists(conversation_id)
+        await get_llm_config("agent1")
+        await spawn_planning(conversation_id, plan_study=True, plan_ref=False)
+        return {"planning_status": "planning"}
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to trigger replan: {exc}")
+        raise HTTPException(status_code=500, detail="触发重新规划失败")

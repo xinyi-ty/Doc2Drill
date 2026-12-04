@@ -24,9 +24,13 @@ export interface SettingsResponse {
   max_conversation_chars: number
 }
 
+export type PlanningStatus = 'idle' | 'planning' | 'ready' | 'failed'
+
 export interface Conversation {
   id: string
   title: string
+  planning_status: PlanningStatus
+  planning_error: string | null
   created_at: string
   updated_at: string
 }
@@ -96,8 +100,14 @@ export interface ChatMessageResponse {
   assistant_message: MessageItem
   modules: KnowledgeModule[]
   documents: DocumentItem[]
+  planning_status: PlanningStatus
   reference_profile: ReferenceProfile | null
   quiz_set: QuizSetSummary | null
+}
+
+export interface RubricPoint {
+  point: string
+  weight: number
 }
 
 export interface QuestionAttempt {
@@ -105,9 +115,12 @@ export interface QuestionAttempt {
   question_id: string
   user_answer: string | string[] | null
   grading_status: GradingStatus
+  grading_source: 'local_rule' | 'llm'
   verdict: GradingVerdict | null
   score: number | null
   explanation: string | null
+  hit_points: string[]
+  missed_points: string[]
   error_message: string | null
   submitted_at: string | null
   graded_at: string | null
@@ -123,6 +136,7 @@ export interface QuestionDetail {
   options: string[] | null
   correct_answer: string | string[]
   answer_hint: string
+  rubric_points: RubricPoint[] | null
   sort_order: number
   attempt: QuestionAttempt
 }
@@ -134,6 +148,66 @@ export interface QuizSetDetail {
 
 export interface SubmitAnswerResponse {
   question_id: string
-  grading_status: 'queued'
+  grading_status: 'queued' | 'graded'
+  grading_source: 'local_rule' | 'llm'
+  verdict: GradingVerdict | null
+  score: number | null
+  explanation: string | null
   submitted_at: string
+}
+
+export interface RoleUsageItem {
+  agent_role: string
+  calls: number
+  input_tokens: number
+  cached_tokens: number
+  output_tokens: number
+  estimated_cost: number
+}
+
+export interface UsageSummary {
+  conversation_id: string
+  total_calls: number
+  input_tokens: number
+  cached_tokens: number
+  output_tokens: number
+  cache_hit_rate: number
+  estimated_cost: number
+  by_role: RoleUsageItem[]
+}
+
+export interface WrongQuestionItem {
+  question_id: string
+  quiz_set_id: string
+  quiz_set_title: string
+  module_id: string | null
+  module_title: string
+  question_type: QuestionType
+  stem: string
+  options: string[] | null
+  correct_answer: string | string[]
+  user_answer: string | string[] | null
+  verdict: string
+  score: number | null
+  explanation: string | null
+}
+
+export interface ModuleAccuracyItem {
+  module_title: string
+  answered_count: number
+  correct_count: number
+  accuracy: number
+  avg_score: number
+}
+
+export interface ReviewResponse {
+  conversation_id: string
+  wrong_questions: WrongQuestionItem[]
+  module_stats: ModuleAccuracyItem[]
+}
+
+export interface LocalExportResponse {
+  file_path: string
+  filename: string
+  question_count: number
 }

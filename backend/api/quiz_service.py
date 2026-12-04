@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 import uuid
 from collections import defaultdict
 from typing import Any
@@ -13,6 +14,11 @@ from doc2drill.agents.planner import ModuleAllocation, QuizDispatchPlan
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.dedup import find_duplicate_indices
+from doc2drill.exceptions import (
+    AuthenticationError,
+    ConfigurationError,
+    InvalidInputError,
+)
 
 _background_tasks: set[asyncio.Task[None]] = set()
 
@@ -223,16 +229,40 @@ async def _execute_pending_batches(
                     async with dedup_lock:
                         avoid_snapshot = list(stem_pool[-30:])
 
-                    generated: list[GeneratedQuestion] = await generate_module_questions(
-                        module_title=mod_title,
-                        module_summary=mod_summary,
-                        module_text=module_text,
-                        allocation=alloc,
-                        style_notes=style_notes,
-                        reference_style=ref_style,
-                        covered_topics=covered_topics,
-                        avoid_stems=avoid_snapshot,
-                    )
+                    generated: list[GeneratedQuestion] = []
+                    for retry_idx in range(cfg.batch_max_retries + 1):
+                        try:
+                            generated = await generate_module_questions(
+                                module_title=mod_title,
+                                module_summary=mod_summary,
+                                module_text=module_text,
+                                allocation=alloc,
+                                style_notes=style_notes,
+                                reference_style=ref_style,
+                                covered_topics=covered_topics,
+                                avoid_stems=avoid_snapshot,
+                                usage_context={
+                                    "conversation_id": conversation_id,
+                                    "quiz_set_id": quiz_set_id,
+                                },
+                            )
+                            break
+                        except (
+                            AuthenticationError,
+                            ConfigurationError,
+                            InvalidInputError,
+                        ):
+                            raise
+                        except Exception as batch_exc:
+                            if retry_idx >= cfg.batch_max_retries:
+                                raise
+                            delay = cfg.batch_retry_base_delay_sec * (
+                                2**retry_idx
+                            ) + random.uniform(0, 1)
+                            logger.warning(
+                                f"Batch {batch['id']} transient error (attempt {retry_idx + 1}), retrying in {delay:.1f}s: {batch_exc}"
+                            )
+                            await asyncio.sleep(delay)
 
                 async with dedup_lock:
                     dup_indices = find_duplicate_indices(
@@ -262,12 +292,20 @@ async def _execute_pending_batches(
                     for q in accepted:
                         q_id = str(uuid.uuid4())
                         attempt_id = str(uuid.uuid4())
+                        rubric_json = (
+                            json.dumps(
+                                [rp.model_dump() for rp in q.rubric_points],
+                                ensure_ascii=False,
+                            )
+                            if q.rubric_points
+                            else None
+                        )
                         await conn.execute(
                             """
                             INSERT INTO questions
                             (id, quiz_set_id, batch_id, module_id, module_title, question_type,
-                             stem, options, correct_answer, answer_hint, sort_order)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             stem, options, correct_answer, answer_hint, rubric_points, sort_order)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 q_id,
@@ -282,6 +320,7 @@ async def _execute_pending_batches(
                                 else None,
                                 json.dumps(q.correct_answer, ensure_ascii=False),
                                 q.answer_hint,
+                                rubric_json,
                                 next_order,
                             ),
                         )

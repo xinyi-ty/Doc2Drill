@@ -43,6 +43,7 @@ class DocumentsConfig(BaseModel):
     )
     chunk_size_chars: int = 4000
     chunk_overlap_chars: int = 300
+    max_concurrent_summaries: int = 4
 
 
 class QuizGenerationConfig(BaseModel):
@@ -52,6 +53,8 @@ class QuizGenerationConfig(BaseModel):
     max_questions: int = 200
     batch_size: int = 8
     max_concurrent_batches: int = 3
+    batch_max_retries: int = 2
+    batch_retry_base_delay_sec: float = 2.0
     dedup_similarity_threshold: float = 0.78
     max_gap_fill_rounds: int = 2
 
@@ -70,7 +73,29 @@ class GradingWorkerConfig(BaseModel):
     """Background grading worker parameters."""
 
     poll_interval_sec: float = 1.0
-    max_auto_retries: int = 1
+    worker_concurrency: int = 3
+    max_auto_retries: int = 3
+    retry_base_delay_sec: float = 2.0
+
+
+class ExportConfig(BaseModel):
+    """Markdown export settings."""
+
+    local_dir: str = "exports"
+
+    def resolve_dir(self, root: Path = PROJECT_ROOT) -> Path:
+        """Resolve local_dir relative to the project root."""
+        p = Path(self.local_dir)
+        return p if p.is_absolute() else root / p
+
+
+class PricingConfig(BaseModel):
+    """Estimated token pricing (per 1M tokens)."""
+
+    default_input_per_1m: float = 1.0
+    default_cached_input_per_1m: float = 0.1
+    default_output_per_1m: float = 2.0
+    models: dict[str, dict[str, float]] = Field(default_factory=dict)
 
 
 class ProjectConfig(BaseModel):
@@ -82,6 +107,8 @@ class ProjectConfig(BaseModel):
     quiz_generation: QuizGenerationConfig = Field(default_factory=QuizGenerationConfig)
     llm: LLMRuntimeConfig = Field(default_factory=LLMRuntimeConfig)
     grading_worker: GradingWorkerConfig = Field(default_factory=GradingWorkerConfig)
+    export: ExportConfig = Field(default_factory=ExportConfig)
+    pricing: PricingConfig = Field(default_factory=PricingConfig)
 
 
 class ModelEnvConfig(BaseModel):
