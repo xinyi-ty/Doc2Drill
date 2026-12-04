@@ -31,10 +31,13 @@ export interface Conversation {
   updated_at: string
 }
 
+export type DocumentRole = 'study_material' | 'reference_bank'
+
 export interface DocumentItem {
   id: string
   conversation_id: string
   filename: string
+  doc_role: DocumentRole
   char_count: number
   created_at: string
 }
@@ -45,8 +48,15 @@ export interface KnowledgeModule {
   title: string
   summary: string
   source_doc_ids: string[]
+  source_chunk_ids: string[]
   sort_order: number
   created_at: string
+}
+
+export interface ReferenceProfile {
+  style_summary: string
+  covered_topics: string[]
+  updated_at: string
 }
 
 export interface MessageItem {
@@ -64,7 +74,9 @@ export interface QuizSetSummary {
   conversation_id: string
   title: string
   total_count: number
-  status: 'generating' | 'ready' | 'failed'
+  completed_batches: number
+  total_batches: number
+  status: 'generating' | 'ready' | 'partial_failed' | 'failed'
   error_message: string | null
   created_at: string
 }
@@ -74,6 +86,7 @@ export interface ConversationDetail {
   documents: DocumentItem[]
   total_char_count: number
   modules: KnowledgeModule[]
+  reference_profile: ReferenceProfile | null
   messages: MessageItem[]
   quiz_sets: QuizSetSummary[]
 }
@@ -83,6 +96,7 @@ export interface ChatMessageResponse {
   assistant_message: MessageItem
   modules: KnowledgeModule[]
   documents: DocumentItem[]
+  reference_profile: ReferenceProfile | null
   quiz_set: QuizSetSummary | null
 }
 

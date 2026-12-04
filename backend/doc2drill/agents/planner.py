@@ -1,13 +1,22 @@
-"""Agent 1: Knowledge module planning, document-grounded Q&A, and task routing."""
+"""Agent 1: Two-stage knowledge planning, reference profiling, QA retrieval, and routing."""
 
+import asyncio
 import json
 import uuid
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
+from doc2drill.dedup import retrieve_top_chunks
 from doc2drill.llm_client import call_llm_structured
+
+
+class ChunkSummaryOutput(BaseModel):
+    """Structured summary for a single document chunk."""
+
+    summary: str = Field(..., min_length=1, description="150字以内的核心考点与概念摘要")
 
 
 class PlannedModule(BaseModel):
@@ -15,6 +24,9 @@ class PlannedModule(BaseModel):
 
     title: str = Field(..., min_length=1, description="模块名称")
     summary: str = Field(..., min_length=1, description="模块涵盖的核心知识点摘要")
+    source_chunk_ids: list[str] = Field(
+        default_factory=list, description="精确关联的切片 ID 列表"
+    )
     source_doc_ids: list[str] = Field(
         default_factory=list, description="关联的资料 ID 列表"
     )
@@ -23,7 +35,21 @@ class PlannedModule(BaseModel):
 class ModulePlanOutput(BaseModel):
     """Structured module partitioning output."""
 
-    modules: list[PlannedModule] = Field(..., min_length=1, max_length=5)
+    modules: list[PlannedModule] = Field(..., min_length=1, max_length=10)
+
+
+class ReferenceProfileOutput(BaseModel):
+    """Extracted style and covered topics from uploaded reference question banks."""
+
+    style_summary: str = Field(
+        ..., min_length=1, description="提问方式、干扰项特征与难度档位总结"
+    )
+    covered_topics: list[str] = Field(
+        default_factory=list, description="参考题库已覆盖的核心考点清单"
+    )
+    sample_stems: list[str] = Field(
+        default_factory=list, description="提取的代表性原题题干（用于查重比对）"
+    )
 
 
 class ModuleAllocation(BaseModel):
@@ -31,10 +57,10 @@ class ModuleAllocation(BaseModel):
 
     module_id: str = Field(..., description="知识模块 ID")
     module_title: str = Field(..., description="知识模块名称")
-    single_choice: int = Field(0, ge=0, le=20)
-    multiple_choice: int = Field(0, ge=0, le=20)
-    fill_blank: int = Field(0, ge=0, le=20)
-    short_answer: int = Field(0, ge=0, le=20)
+    single_choice: int = Field(0, ge=0, le=200)
+    multiple_choice: int = Field(0, ge=0, le=200)
+    fill_blank: int = Field(0, ge=0, le=200)
+    short_answer: int = Field(0, ge=0, le=200)
     focus: str = Field("", description="本模块出题侧重点")
 
     @property
@@ -57,10 +83,13 @@ class QuizDispatchPlan(BaseModel):
 
     @model_validator(mode="after")
     def validate_total_questions(self) -> "QuizDispatchPlan":
-        """Ensure total allocated questions fall within Part A bounds (1..20)."""
+        """Ensure total allocated questions fall within configured bounds."""
+        cfg = get_project_config().quiz_generation
         total = sum(item.total for item in self.allocations)
-        if total < 1 or total > 20:
-            raise ValueError(f"Part A 单次总题量必须在 1~20 之间，当前为 {total}")
+        if total < cfg.min_questions or total > cfg.max_questions:
+            raise ValueError(
+                f"单次总题量必须在 {cfg.min_questions}~{cfg.max_questions} 之间，当前为 {total}"
+            )
         return self
 
 
@@ -88,19 +117,72 @@ class ChatRouteDecision(BaseModel):
         return self
 
 
-async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
-    """Re-partition all active documents in a conversation into 2-5 knowledge modules."""
+async def summarize_document_chunks(document_id: str, filename: str) -> None:
+    """Stage 1 (Map): summarize each un-summarized chunk of a newly uploaded document."""
     async with get_connection() as conn:
-        cursor = await conn.execute(
+        cur = await conn.execute(
             """
-            SELECT id, filename, content_text, char_count
+            SELECT id, chunk_index, heading_path, content_text, chunk_summary
+            FROM document_chunks
+            WHERE document_id = ?
+            ORDER BY chunk_index ASC
+            """,
+            (document_id,),
+        )
+        chunks = [dict(r) for r in await cur.fetchall()]
+
+    if not chunks:
+        return
+
+    sem = asyncio.Semaphore(3)
+
+    async def _summarize_one(chunk: dict[str, Any]) -> tuple[str, str]:
+        if chunk["chunk_summary"]:
+            return chunk["id"], chunk["chunk_summary"]
+        async with sem:
+            system_prompt = (
+                "你是文档知识提炼助手。请阅读以下学习资料切片，"
+                "用 150 字以内提炼出核心概念、关键术语、公式或结论要点。"
+            )
+            user_prompt = (
+                f"【文件】{filename}\n"
+                f"【章节路径】{chunk['heading_path'] or '正文'}\n\n"
+                f"{chunk['content_text']}"
+            )
+            res = await call_llm_structured(
+                system_prompt, user_prompt, ChunkSummaryOutput, role="agent1", max_tokens=512
+            )
+            return chunk["id"], res.summary
+
+    results = await asyncio.gather(*[_summarize_one(c) for c in chunks])
+    doc_summary = "\n".join(f"- {summary}" for _, summary in results)
+
+    async with get_connection() as conn:
+        for chunk_id, summary in results:
+            await conn.execute(
+                "UPDATE document_chunks SET chunk_summary = ? WHERE id = ?",
+                (summary, chunk_id),
+            )
+        await conn.execute(
+            "UPDATE documents SET doc_summary = ? WHERE id = ?",
+            (doc_summary, document_id),
+        )
+        await conn.commit()
+
+
+async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
+    """Stage 2 (Reduce): partition study_material chunks into 2-10 knowledge modules."""
+    async with get_connection() as conn:
+        doc_cur = await conn.execute(
+            """
+            SELECT id, filename, char_count
             FROM documents
-            WHERE conversation_id = ?
+            WHERE conversation_id = ? AND doc_role = 'study_material'
             ORDER BY created_at ASC
             """,
             (conversation_id,),
         )
-        docs = [dict(row) for row in await cursor.fetchall()]
+        docs = [dict(row) for row in await doc_cur.fetchall()]
 
         if not docs:
             await conn.execute(
@@ -110,24 +192,41 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
             await conn.commit()
             return []
 
-    doc_blocks = []
-    valid_doc_ids = {d["id"] for d in docs}
-    for doc in docs:
-        doc_blocks.append(
-            f"【资料 ID: {doc['id']} | 文件名: {doc['filename']} | 字数: {doc['char_count']}】\n"
-            f"{doc['content_text']}"
+        chunk_cur = await conn.execute(
+            """
+            SELECT c.id, c.document_id, d.filename, c.chunk_index, c.heading_path,
+                   c.chunk_summary, c.content_text, c.char_count
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.conversation_id = ? AND d.doc_role = 'study_material'
+            ORDER BY d.created_at ASC, c.chunk_index ASC
+            """,
+            (conversation_id,),
         )
-    combined_docs = "\n\n---\n\n".join(doc_blocks)
+        chunks = [dict(row) for row in await chunk_cur.fetchall()]
+
+    valid_doc_ids = {d["id"] for d in docs}
+    valid_chunk_ids = {c["id"] for c in chunks}
+    chunk_to_doc = {c["id"]: c["document_id"] for c in chunks}
+
+    chunk_map_lines = []
+    for c in chunks:
+        snippet = c["chunk_summary"] or c["content_text"][:200]
+        chunk_map_lines.append(
+            f"- 切片 ID: {c['id']} | 文件: {c['filename']} | "
+            f"章节: {c['heading_path'] or '正文'} | 字数: {c['char_count']}\n"
+            f"  要点: {snippet}"
+        )
 
     system_prompt = (
-        "你是 DOC2Drill 的主控规划器（Agent 1）。请阅读当前对话下的全部学习资料，"
-        "将其合理划分为 2~5 个相对独立的知识模块（若资料内容极少可划分为 1~2 个模块）。"
-        "每个模块需给出简洁标题、核心知识点摘要，以及关联的资料 ID 列表。"
+        "你是 DOC2Drill 的主控规划器（Agent 1）。请阅读当前对话下全部学习资料的切片考点地图，"
+        "将相关切片聚类划分为 2~10 个相对独立的知识模块（若只有 1 个切片可划分为 1 个模块）。"
+        "每个模块必须给出标题、核心知识点摘要，并在 source_chunk_ids 中精确填入归属该模块的切片 ID 列表。"
     )
-    user_prompt = f"以下是当前对话的全部学习资料：\n\n{combined_docs}"
+    user_prompt = "以下是全量资料的切片考点地图：\n\n" + "\n".join(chunk_map_lines)
 
     plan = await call_llm_structured(
-        system_prompt, user_prompt, ModulePlanOutput, role="agent1"
+        system_prompt, user_prompt, ModulePlanOutput, role="agent1", max_tokens=4096
     )
 
     now = utc_now_iso()
@@ -139,21 +238,36 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
         )
         for idx, mod in enumerate(plan.modules):
             mod_id = str(uuid.uuid4())
-            filtered_ids = [did for did in mod.source_doc_ids if did in valid_doc_ids]
-            if not filtered_ids:
-                filtered_ids = [d["id"] for d in docs]
+            filtered_chunk_ids = [
+                cid for cid in mod.source_chunk_ids if cid in valid_chunk_ids
+            ]
+            if not filtered_chunk_ids:
+                filtered_chunk_ids = [c["id"] for c in chunks]
+
+            derived_doc_ids = list(
+                dict.fromkeys(
+                    chunk_to_doc[cid]
+                    for cid in filtered_chunk_ids
+                    if cid in chunk_to_doc
+                )
+            )
+            filtered_doc_ids = [
+                did for did in (mod.source_doc_ids or derived_doc_ids) if did in valid_doc_ids
+            ] or derived_doc_ids
+
             await conn.execute(
                 """
                 INSERT INTO knowledge_modules
-                (id, conversation_id, title, summary, source_doc_ids, sort_order, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (id, conversation_id, title, summary, source_doc_ids, source_chunk_ids, sort_order, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mod_id,
                     conversation_id,
                     mod.title,
                     mod.summary,
-                    json.dumps(filtered_ids, ensure_ascii=False),
+                    json.dumps(filtered_doc_ids, ensure_ascii=False),
+                    json.dumps(filtered_chunk_ids, ensure_ascii=False),
                     idx,
                     now,
                 ),
@@ -164,7 +278,8 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
                     "conversation_id": conversation_id,
                     "title": mod.title,
                     "summary": mod.summary,
-                    "source_doc_ids": filtered_ids,
+                    "source_doc_ids": filtered_doc_ids,
+                    "source_chunk_ids": filtered_chunk_ids,
                     "sort_order": idx,
                     "created_at": now,
                 }
@@ -174,56 +289,134 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
     return saved_modules
 
 
+async def extract_reference_profile(conversation_id: str) -> Optional[dict[str, Any]]:
+    """Analyze uploaded reference_bank documents to extract style and covered topics."""
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT id, filename, content_text
+            FROM documents
+            WHERE conversation_id = ? AND doc_role = 'reference_bank'
+            ORDER BY created_at ASC
+            """,
+            (conversation_id,),
+        )
+        ref_docs = [dict(r) for r in await cur.fetchall()]
+
+        if not ref_docs:
+            await conn.execute(
+                "DELETE FROM reference_profiles WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            await conn.commit()
+            return None
+
+    combined_ref = "\n\n---\n\n".join(
+        f"### 参考题库: {d['filename']}\n{d['content_text'][:15000]}" for d in ref_docs
+    )
+    system_prompt = (
+        "你是命题风格分析专家。请分析用户上传的参考题库（历史真题或课后题），"
+        "提炼出题风格（提问方式、干扰项特征、难度档位）、已有考点清单以及最多 50 条代表性原题题干。"
+    )
+    profile = await call_llm_structured(
+        system_prompt, combined_ref, ReferenceProfileOutput, role="agent1", max_tokens=4096
+    )
+
+    now = utc_now_iso()
+    profile_id = str(uuid.uuid4())
+    async with get_connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO reference_profiles (id, conversation_id, style_summary, covered_topics, sample_stems, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET
+                style_summary = excluded.style_summary,
+                covered_topics = excluded.covered_topics,
+                sample_stems = excluded.sample_stems,
+                updated_at = excluded.updated_at
+            """,
+            (
+                profile_id,
+                conversation_id,
+                profile.style_summary,
+                json.dumps(profile.covered_topics, ensure_ascii=False),
+                json.dumps(profile.sample_stems, ensure_ascii=False),
+                now,
+            ),
+        )
+        await conn.commit()
+
+    return {
+        "style_summary": profile.style_summary,
+        "covered_topics": profile.covered_topics,
+        "sample_stems": profile.sample_stems,
+        "updated_at": now,
+    }
+
+
 async def route_chat_message(
     conversation_id: str,
     user_message: str,
     recent_messages: list[dict[str, Any]],
 ) -> ChatRouteDecision:
-    """Interpret user intent (Q&A, delete document, or dispatch quiz generation)."""
+    """Interpret user intent (Q&A with top-K chunk retrieval, delete, or quiz dispatch)."""
     async with get_connection() as conn:
         doc_cur = await conn.execute(
-            "SELECT id, filename, content_text, char_count FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
+            "SELECT id, filename, doc_role, char_count FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
             (conversation_id,),
         )
         docs = [dict(row) for row in await doc_cur.fetchall()]
 
         mod_cur = await conn.execute(
-            "SELECT id, title, summary, source_doc_ids FROM knowledge_modules WHERE conversation_id = ? ORDER BY sort_order ASC",
+            "SELECT id, title, summary FROM knowledge_modules WHERE conversation_id = ? ORDER BY sort_order ASC",
             (conversation_id,),
         )
         modules = [dict(row) for row in await mod_cur.fetchall()]
 
+        chunk_cur = await conn.execute(
+            """
+            SELECT c.id, c.heading_path, c.content_text, d.filename
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.conversation_id = ? AND d.doc_role = 'study_material'
+            """,
+            (conversation_id,),
+        )
+        all_chunks = [dict(row) for row in await chunk_cur.fetchall()]
+
+    top_chunks = retrieve_top_chunks(user_message, all_chunks, top_k=6)
+    retrieved_text = "\n\n---\n\n".join(
+        f"### {c['filename']} | {c['heading_path'] or '正文'}\n{c['content_text']}"
+        for c in top_chunks
+    )
+
     doc_summary_lines = [
-        f"- ID: {d['id']} | 文件名: {d['filename']} ({d['char_count']} 字)"
+        f"- ID: {d['id']} | 文件名: {d['filename']} | 类型: {d['doc_role']} ({d['char_count']} 字)"
         for d in docs
     ]
     module_lines = [
         f"- 模块 ID: {m['id']} | 标题: {m['title']} | 摘要: {m['summary']}"
         for m in modules
     ]
-    history_lines = [
-        f"{m['role']}: {m['content']}" for m in recent_messages[-8:]
-    ]
-    docs_full_text = "\n\n".join(
-        f"### {d['filename']} (ID: {d['id']})\n{d['content_text']}" for d in docs
-    )
+    history_lines = [f"{m['role']}: {m['content']}" for m in recent_messages[-8:]]
+    max_q = get_project_config().quiz_generation.max_questions
 
     system_prompt = (
         "你是 DOC2Drill 的主 Agent（Agent 1），兼任资料答疑助手、资料管理员与出题调度器。\n"
         "根据用户输入与当前资料库状态，判断意图并严格输出 JSON：\n"
-        "1. intent = 'qa'：用户询问知识点、要求总结、或普通交流。请直接基于已上传资料认真回答（若尚未上传资料，如实说明并引导上传）。\n"
-        "2. intent = 'delete_document'：用户明确要求删除某份已上传的资料文件。在 target_doc_ids 中填入匹配到的资料 ID。\n"
+        "1. intent = 'qa'：用户询问知识点、要求总结、或普通交流。请结合当前知识模块与检索到的原文切片认真回答（若尚未上传资料，如实说明并引导上传）。\n"
+        "2. intent = 'delete_document'：用户明确要求删除某份已上传的资料或参考题库文件。在 target_doc_ids 中填入匹配到的资料 ID。\n"
         "3. intent = 'generate_quiz'：用户要求出题/生成练习题/测试。必须满足：\n"
-        "   - 若当前没有资料或没有知识模块，不可强行出题，应改为 intent = 'qa' 并提示先上传资料。\n"
-        "   - 单次总题量控制在 10~20 题之间（若用户明确指定了较少题量则按用户要求，但不得超过 20 题）。\n"
-        "   - 支持题型：single_choice（单选）、multiple_choice（多选）、fill_blank（填空）、short_answer（简答）。若用户未指定题型比例，默认合理搭配单选、填空与简答。\n"
+        "   - 若当前没有学习资料或知识模块，不可强行出题，应改为 intent = 'qa' 并提示先上传学习资料。\n"
+        f"   - 单次总题量支持 1~{max_q} 题（默认 10~50 题，若用户指定了 50~200 题则按用户要求分配）。\n"
+        "   - 支持题型：single_choice（单选）、multiple_choice（多选）、fill_blank（填空）、short_answer（简答）。\n"
         "   - allocations 中的 module_id 必须严格使用下方提供的真实模块 ID。"
     )
 
     user_prompt = (
-        f"【已上传资料清单】\n{chr(10).join(doc_summary_lines) or '（暂无资料）'}\n\n"
+        f"【已上传文件清单】\n{chr(10).join(doc_summary_lines) or '（暂无文件）'}\n\n"
         f"【当前知识模块分批】\n{chr(10).join(module_lines) or '（暂无模块）'}\n\n"
-        f"【资料原文】\n{docs_full_text or '（无）'}\n\n"
+        f"【相关资料切片（Top-K 检索）】\n{retrieved_text or '（无）'}\n\n"
         f"【近期对话记录】\n{chr(10).join(history_lines) or '（无）'}\n\n"
         f"【当前用户输入】\n{user_message}"
     )

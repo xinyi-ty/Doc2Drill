@@ -1,139 +1,459 @@
-"""Background orchestration for Agent 2 quiz generation."""
+"""Batched concurrent quiz generation, deduplication, gap-filling, and resume."""
 
 import asyncio
 import json
 import uuid
+from collections import defaultdict
+from typing import Any
 
 from loguru import logger
 
 from doc2drill.agents.generator import GeneratedQuestion, generate_module_questions
-from doc2drill.agents.planner import QuizDispatchPlan
+from doc2drill.agents.planner import ModuleAllocation, QuizDispatchPlan
+from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
+from doc2drill.dedup import find_duplicate_indices
 
 _background_tasks: set[asyncio.Task[None]] = set()
 
 
-async def _run_quiz_generation(
-    quiz_set_id: str, conversation_id: str, quiz_plan: QuizDispatchPlan
+def _split_allocation_into_batches(
+    alloc: ModuleAllocation, batch_size: int
+) -> list[dict[str, int]]:
+    """Split a module's type counts into chunks of at most batch_size questions."""
+    items: list[str] = (
+        ["single_choice"] * alloc.single_choice
+        + ["multiple_choice"] * alloc.multiple_choice
+        + ["fill_blank"] * alloc.fill_blank
+        + ["short_answer"] * alloc.short_answer
+    )
+    batches: list[dict[str, int]] = []
+    for i in range(0, len(items), max(1, batch_size)):
+        chunk = items[i : i + max(1, batch_size)]
+        counts = {
+            "single_choice": chunk.count("single_choice"),
+            "multiple_choice": chunk.count("multiple_choice"),
+            "fill_blank": chunk.count("fill_blank"),
+            "short_answer": chunk.count("short_answer"),
+        }
+        batches.append(counts)
+    return batches
+
+
+async def create_batches_for_plan(
+    quiz_set_id: str, quiz_plan: QuizDispatchPlan
+) -> int:
+    """Persist initial pending quiz_batches for a QuizDispatchPlan."""
+    batch_size = get_project_config().quiz_generation.batch_size
+    now = utc_now_iso()
+    batch_rows: list[tuple[Any, ...]] = []
+    batch_idx = 0
+
+    for alloc in quiz_plan.allocations:
+        for counts in _split_allocation_into_batches(alloc, batch_size):
+            batch_rows.append(
+                (
+                    str(uuid.uuid4()),
+                    quiz_set_id,
+                    alloc.module_id,
+                    alloc.module_title,
+                    batch_idx,
+                    counts["single_choice"],
+                    counts["multiple_choice"],
+                    counts["fill_blank"],
+                    counts["short_answer"],
+                    0,
+                    "pending",
+                    now,
+                    now,
+                )
+            )
+            batch_idx += 1
+
+    async with get_connection() as conn:
+        for row in batch_rows:
+            await conn.execute(
+                """
+                INSERT INTO quiz_batches
+                (id, quiz_set_id, module_id, module_title, batch_index,
+                 single_choice_count, multiple_choice_count, fill_blank_count,
+                 short_answer_count, is_gap_fill, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                row,
+            )
+        await conn.execute(
+            "UPDATE quiz_sets SET total_batches = ? WHERE id = ?",
+            (len(batch_rows), quiz_set_id),
+        )
+        await conn.commit()
+
+    return len(batch_rows)
+
+
+async def _load_module_context(
+    conversation_id: str,
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    str,
+    list[str],
+    list[str],
+]:
+    """Load modules, chunks, reference profile, and existing stems."""
+    async with get_connection() as conn:
+        chunk_cur = await conn.execute(
+            """
+            SELECT c.id, c.heading_path, c.content_text, d.filename
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.conversation_id = ? AND d.doc_role = 'study_material'
+            ORDER BY d.created_at ASC, c.chunk_index ASC
+            """,
+            (conversation_id,),
+        )
+        chunks_by_id = {r["id"]: dict(r) for r in await chunk_cur.fetchall()}
+
+        mod_cur = await conn.execute(
+            "SELECT id, title, summary, source_chunk_ids FROM knowledge_modules WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        modules_by_id = {r["id"]: dict(r) for r in await mod_cur.fetchall()}
+
+        ref_cur = await conn.execute(
+            "SELECT style_summary, covered_topics, sample_stems FROM reference_profiles WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        ref_row = await ref_cur.fetchone()
+
+        stem_cur = await conn.execute(
+            """
+            SELECT q.stem FROM questions q
+            JOIN quiz_sets qs ON qs.id = q.quiz_set_id
+            WHERE qs.conversation_id = ?
+            """,
+            (conversation_id,),
+        )
+        existing_stems = [r["stem"] for r in await stem_cur.fetchall()]
+
+    ref_style = ref_row["style_summary"] if ref_row else ""
+    covered_topics: list[str] = json.loads(ref_row["covered_topics"]) if ref_row else []
+    sample_stems: list[str] = json.loads(ref_row["sample_stems"]) if ref_row else []
+    return modules_by_id, chunks_by_id, ref_style, covered_topics, existing_stems + sample_stems
+
+
+async def _execute_pending_batches(
+    quiz_set_id: str, conversation_id: str, style_notes: str = ""
 ) -> None:
-    """Execute Agent 2 serially per module and persist generated questions."""
-    try:
+    """Run all pending batches for a quiz set with bounded concurrency and dedup."""
+    cfg = get_project_config().quiz_generation
+    sem = asyncio.Semaphore(cfg.max_concurrent_batches)
+    dedup_lock = asyncio.Lock()
+
+    (
+        modules_by_id,
+        chunks_by_id,
+        ref_style,
+        covered_topics,
+        stem_pool,
+    ) = await _load_module_context(conversation_id)
+
+    for round_idx in range(cfg.max_gap_fill_rounds + 1):
         async with get_connection() as conn:
-            doc_cur = await conn.execute(
-                "SELECT id, filename, content_text FROM documents WHERE conversation_id = ?",
-                (conversation_id,),
+            b_cur = await conn.execute(
+                """
+                SELECT * FROM quiz_batches
+                WHERE quiz_set_id = ? AND status = 'pending'
+                ORDER BY batch_index ASC
+                """,
+                (quiz_set_id,),
             )
-            docs_by_id = {row["id"]: dict(row) for row in await doc_cur.fetchall()}
+            pending_batches = [dict(r) for r in await b_cur.fetchall()]
 
-            mod_cur = await conn.execute(
-                "SELECT id, title, summary, source_doc_ids FROM knowledge_modules WHERE conversation_id = ?",
-                (conversation_id,),
-            )
-            modules_by_id = {row["id"]: dict(row) for row in await mod_cur.fetchall()}
+        if not pending_batches:
+            break
 
-        all_generated: list[tuple[str, str, GeneratedQuestion]] = []
-        for alloc in quiz_plan.allocations:
-            if alloc.total <= 0:
-                continue
-            mod_row = modules_by_id.get(alloc.module_id)
-            if mod_row:
-                doc_ids = json.loads(mod_row["source_doc_ids"])
-                mod_docs = [docs_by_id[did] for did in doc_ids if did in docs_by_id]
-                if not mod_docs:
-                    mod_docs = list(docs_by_id.values())
-                mod_title = mod_row["title"]
-                mod_summary = mod_row["summary"]
-            else:
-                mod_docs = list(docs_by_id.values())
-                mod_title = alloc.module_title
-                mod_summary = alloc.focus
+        gap_counts: dict[tuple[str, str], dict[str, int]] = defaultdict(
+            lambda: {
+                "single_choice": 0,
+                "multiple_choice": 0,
+                "fill_blank": 0,
+                "short_answer": 0,
+            }
+        )
 
-            module_text = "\n\n---\n\n".join(
-                f"### {d['filename']}\n{d['content_text']}" for d in mod_docs
-            )
-            questions = await generate_module_questions(
-                module_title=mod_title,
-                module_summary=mod_summary,
-                module_text=module_text,
-                allocation=alloc,
-                style_notes=quiz_plan.style_notes,
-            )
-            for q in questions:
-                all_generated.append((alloc.module_id, mod_title, q))
+        async def _run_one_batch(batch: dict[str, Any]) -> None:
+            now = utc_now_iso()
+            async with get_connection() as conn:
+                await conn.execute(
+                    "UPDATE quiz_batches SET status = 'running', updated_at = ? WHERE id = ?",
+                    (now, batch["id"]),
+                )
+                await conn.commit()
 
-        now = utc_now_iso()
+            try:
+                async with sem:
+                    mod_row = modules_by_id.get(batch["module_id"])
+                    if mod_row:
+                        chunk_ids = json.loads(mod_row.get("source_chunk_ids") or "[]")
+                        mod_chunks = [
+                            chunks_by_id[cid] for cid in chunk_ids if cid in chunks_by_id
+                        ]
+                        if not mod_chunks:
+                            mod_chunks = list(chunks_by_id.values())
+                        mod_title = mod_row["title"]
+                        mod_summary = mod_row["summary"]
+                    else:
+                        mod_chunks = list(chunks_by_id.values())
+                        mod_title = batch["module_title"]
+                        mod_summary = ""
+
+                    module_text = "\n\n---\n\n".join(
+                        f"### {c['filename']} | {c['heading_path'] or '正文'}\n{c['content_text']}"
+                        for c in mod_chunks
+                    )
+                    alloc = ModuleAllocation(
+                        module_id=batch["module_id"],
+                        module_title=mod_title,
+                        single_choice=batch["single_choice_count"],
+                        multiple_choice=batch["multiple_choice_count"],
+                        fill_blank=batch["fill_blank_count"],
+                        short_answer=batch["short_answer_count"],
+                    )
+                    async with dedup_lock:
+                        avoid_snapshot = list(stem_pool[-30:])
+
+                    generated: list[GeneratedQuestion] = await generate_module_questions(
+                        module_title=mod_title,
+                        module_summary=mod_summary,
+                        module_text=module_text,
+                        allocation=alloc,
+                        style_notes=style_notes,
+                        reference_style=ref_style,
+                        covered_topics=covered_topics,
+                        avoid_stems=avoid_snapshot,
+                    )
+
+                async with dedup_lock:
+                    dup_indices = find_duplicate_indices(
+                        [q.stem for q in generated],
+                        stem_pool,
+                        threshold=cfg.dedup_similarity_threshold,
+                    )
+                    accepted: list[GeneratedQuestion] = []
+                    for i, q in enumerate(generated):
+                        if i in dup_indices:
+                            gap_counts[(batch["module_id"], mod_title)][
+                                q.question_type
+                            ] += 1
+                        else:
+                            accepted.append(q)
+                            stem_pool.append(q.stem)
+
+                done_now = utc_now_iso()
+                async with get_connection() as conn:
+                    cnt_cur = await conn.execute(
+                        "SELECT COALESCE(MAX(sort_order), -1) AS max_ord FROM questions WHERE quiz_set_id = ?",
+                        (quiz_set_id,),
+                    )
+                    cnt_row = await cnt_cur.fetchone()
+                    next_order = (int(cnt_row["max_ord"]) if cnt_row else -1) + 1
+
+                    for q in accepted:
+                        q_id = str(uuid.uuid4())
+                        attempt_id = str(uuid.uuid4())
+                        await conn.execute(
+                            """
+                            INSERT INTO questions
+                            (id, quiz_set_id, batch_id, module_id, module_title, question_type,
+                             stem, options, correct_answer, answer_hint, sort_order)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                q_id,
+                                quiz_set_id,
+                                batch["id"],
+                                batch["module_id"],
+                                mod_title,
+                                q.question_type,
+                                q.stem,
+                                json.dumps(q.options, ensure_ascii=False)
+                                if q.options is not None
+                                else None,
+                                json.dumps(q.correct_answer, ensure_ascii=False),
+                                q.answer_hint,
+                                next_order,
+                            ),
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO question_attempts
+                            (id, question_id, quiz_set_id, grading_status)
+                            VALUES (?, ?, ?, 'unanswered')
+                            """,
+                            (attempt_id, q_id, quiz_set_id),
+                        )
+                        next_order += 1
+
+                    await conn.execute(
+                        """
+                        UPDATE quiz_batches
+                        SET status = 'completed', error_message = NULL, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (done_now, batch["id"]),
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE quiz_sets
+                        SET completed_batches = (
+                            SELECT COUNT(*) FROM quiz_batches WHERE quiz_set_id = ? AND status = 'completed'
+                        ),
+                        total_count = (
+                            SELECT COUNT(*) FROM questions WHERE quiz_set_id = ?
+                        )
+                        WHERE id = ?
+                        """,
+                        (quiz_set_id, quiz_set_id, quiz_set_id),
+                    )
+                    await conn.commit()
+            except Exception as exc:
+                logger.error(f"Batch {batch['id']} failed: {exc}")
+                fail_now = utc_now_iso()
+                async with get_connection() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE quiz_batches
+                        SET status = 'failed', error_message = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (str(exc), fail_now, batch["id"]),
+                    )
+                    await conn.commit()
+
+        await asyncio.gather(*[_run_one_batch(b) for b in pending_batches])
+
+        # Spawn gap-fill batches if duplicates were dropped and rounds remain.
+        total_gaps = sum(sum(c.values()) for c in gap_counts.values())
+        if total_gaps == 0 or round_idx >= cfg.max_gap_fill_rounds:
+            break
+
+        now_gap = utc_now_iso()
         async with get_connection() as conn:
-            for idx, (mod_id, mod_title, q) in enumerate(all_generated):
-                q_id = str(uuid.uuid4())
-                attempt_id = str(uuid.uuid4())
+            max_idx_row = await (
+                await conn.execute(
+                    "SELECT COALESCE(MAX(batch_index), -1) AS m FROM quiz_batches WHERE quiz_set_id = ?",
+                    (quiz_set_id,),
+                )
+            ).fetchone()
+            next_b_idx = (int(max_idx_row["m"]) if max_idx_row else -1) + 1
+            added_gap_batches = 0
+            for (mod_id, mod_title), counts in gap_counts.items():
+                if sum(counts.values()) <= 0:
+                    continue
                 await conn.execute(
                     """
-                    INSERT INTO questions
-                    (id, quiz_set_id, module_id, module_title, question_type, stem,
-                     options, correct_answer, answer_hint, sort_order)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO quiz_batches
+                    (id, quiz_set_id, module_id, module_title, batch_index,
+                     single_choice_count, multiple_choice_count, fill_blank_count,
+                     short_answer_count, is_gap_fill, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
                     """,
                     (
-                        q_id,
+                        str(uuid.uuid4()),
                         quiz_set_id,
                         mod_id,
                         mod_title,
-                        q.question_type,
-                        q.stem,
-                        json.dumps(q.options, ensure_ascii=False)
-                        if q.options is not None
-                        else None,
-                        json.dumps(q.correct_answer, ensure_ascii=False),
-                        q.answer_hint,
-                        idx,
+                        next_b_idx,
+                        counts["single_choice"],
+                        counts["multiple_choice"],
+                        counts["fill_blank"],
+                        counts["short_answer"],
+                        now_gap,
+                        now_gap,
                     ),
                 )
+                next_b_idx += 1
+                added_gap_batches += 1
+            if added_gap_batches > 0:
                 await conn.execute(
                     """
-                    INSERT INTO question_attempts
-                    (id, question_id, quiz_set_id, grading_status)
-                    VALUES (?, ?, ?, 'unanswered')
+                    UPDATE quiz_sets
+                    SET total_batches = (SELECT COUNT(*) FROM quiz_batches WHERE quiz_set_id = ?)
+                    WHERE id = ?
                     """,
-                    (attempt_id, q_id, quiz_set_id),
+                    (quiz_set_id, quiz_set_id),
                 )
-
-            await conn.execute(
-                """
-                UPDATE quiz_sets
-                SET status = 'ready', total_count = ?
-                WHERE id = ?
-                """,
-                (len(all_generated), quiz_set_id),
-            )
-            await conn.execute(
-                "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                (now, conversation_id),
-            )
             await conn.commit()
 
-        logger.info(
-            f"Quiz set {quiz_set_id} generated with {len(all_generated)} questions"
+    # Finalize quiz_sets status based on batch outcomes.
+    now_end = utc_now_iso()
+    async with get_connection() as conn:
+        stats_row = await (
+            await conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_b,
+                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS done_b,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS fail_b
+                FROM quiz_batches
+                WHERE quiz_set_id = ?
+                """,
+                (quiz_set_id,),
+            )
+        ).fetchone()
+        q_cnt_row = await (
+            await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM questions WHERE quiz_set_id = ?",
+                (quiz_set_id,),
+            )
+        ).fetchone()
+
+        total_b = int(stats_row["total_b"]) if stats_row else 0
+        done_b = int(stats_row["done_b"] or 0) if stats_row else 0
+        fail_b = int(stats_row["fail_b"] or 0) if stats_row else 0
+        q_cnt = int(q_cnt_row["cnt"]) if q_cnt_row else 0
+
+        if fail_b == 0 and done_b == total_b:
+            final_status = "ready"
+            err_msg = None
+        elif done_b > 0:
+            final_status = "partial_failed"
+            err_msg = f"有 {fail_b} 个批次生成失败，可点击继续生成补全"
+        else:
+            final_status = "failed"
+            err_msg = "所有出题批次均生成失败，请检查模型配置后重试"
+
+        await conn.execute(
+            """
+            UPDATE quiz_sets
+            SET status = ?, total_count = ?, completed_batches = ?, total_batches = ?, error_message = ?
+            WHERE id = ?
+            """,
+            (final_status, q_cnt, done_b, total_b, err_msg, quiz_set_id),
         )
-    except Exception as exc:
-        logger.exception(f"Quiz generation failed for {quiz_set_id}: {exc}")
-        async with get_connection() as conn:
-            await conn.execute(
-                """
-                UPDATE quiz_sets
-                SET status = 'failed', error_message = ?
-                WHERE id = ?
-                """,
-                (str(exc), quiz_set_id),
-            )
-            await conn.commit()
+        await conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            (now_end, conversation_id),
+        )
+        await conn.commit()
 
 
 def spawn_quiz_generation(
     quiz_set_id: str, conversation_id: str, quiz_plan: QuizDispatchPlan
 ) -> None:
-    """Launch background quiz generation without blocking the chat HTTP response."""
+    """Launch background batched quiz generation."""
     task = asyncio.create_task(
-        _run_quiz_generation(quiz_set_id, conversation_id, quiz_plan)
+        _execute_pending_batches(quiz_set_id, conversation_id, quiz_plan.style_notes)
+    )
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def spawn_quiz_resume(quiz_set_id: str, conversation_id: str) -> None:
+    """Launch background resume for pending/failed batches."""
+    task = asyncio.create_task(
+        _execute_pending_batches(quiz_set_id, conversation_id, "")
     )
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)

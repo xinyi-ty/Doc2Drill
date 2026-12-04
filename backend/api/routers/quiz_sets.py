@@ -15,6 +15,7 @@ from api.models import (
     SubmitAnswerRequest,
     SubmitAnswerResponse,
 )
+from api.quiz_service import spawn_quiz_resume
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, InvalidInputError, NotFoundError
 
@@ -28,7 +29,7 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
         async with get_connection() as conn:
             qs_cur = await conn.execute(
                 """
-                SELECT id, conversation_id, title, total_count, status, error_message, created_at
+                SELECT id, conversation_id, title, total_count, completed_batches, total_batches, status, error_message, created_at
                 FROM quiz_sets WHERE id = ?
                 """,
                 (quiz_set_id,),
@@ -215,3 +216,64 @@ async def retry_grade(quiz_set_id: str, question_id: str) -> SubmitAnswerRespons
     except Exception as exc:
         logger.exception(f"Failed to retry grading: {exc}")
         raise HTTPException(status_code=500, detail="重新批改失败")
+
+
+@router.post("/quiz-sets/{quiz_set_id}/resume", response_model=QuizSetSummaryResponse)
+async def resume_quiz_set(quiz_set_id: str) -> QuizSetSummaryResponse:
+    """Resume a partial_failed or failed quiz set from incomplete batches."""
+    try:
+        now = utc_now_iso()
+        async with get_connection() as conn:
+            qs_row = await (
+                await conn.execute(
+                    """
+                    SELECT id, conversation_id, title, total_count, completed_batches, total_batches, status, error_message, created_at
+                    FROM quiz_sets WHERE id = ?
+                    """,
+                    (quiz_set_id,),
+                )
+            ).fetchone()
+            if not qs_row:
+                raise NotFoundError("题集不存在")
+            if qs_row["status"] == "generating":
+                raise InvalidInputError("该题集正在生成中")
+            if qs_row["status"] == "ready":
+                return QuizSetSummaryResponse(**dict(qs_row))
+
+            await conn.execute(
+                """
+                UPDATE quiz_batches
+                SET status = 'pending', error_message = NULL, updated_at = ?
+                WHERE quiz_set_id = ? AND status IN ('failed', 'running')
+                """,
+                (now, quiz_set_id),
+            )
+            await conn.execute(
+                """
+                UPDATE quiz_sets
+                SET status = 'generating', error_message = NULL
+                WHERE id = ?
+                """,
+                (quiz_set_id,),
+            )
+            await conn.commit()
+
+        spawn_quiz_resume(quiz_set_id, qs_row["conversation_id"])
+        return QuizSetSummaryResponse(
+            id=qs_row["id"],
+            conversation_id=qs_row["conversation_id"],
+            title=qs_row["title"],
+            total_count=qs_row["total_count"],
+            completed_batches=qs_row["completed_batches"],
+            total_batches=qs_row["total_batches"],
+            status="generating",
+            error_message=None,
+            created_at=qs_row["created_at"],
+        )
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to resume quiz set {quiz_set_id}: {exc}")
+        raise HTTPException(status_code=500, detail="断点续传失败")

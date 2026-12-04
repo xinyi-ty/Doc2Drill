@@ -4,8 +4,11 @@ import type {
   Conversation,
   ConversationDetail,
   DocumentItem,
+  DocumentRole,
   KnowledgeModule,
   QuizSetDetail,
+  QuizSetSummary,
+  ReferenceProfile,
   SettingsResponse,
   SubmitAnswerResponse,
 } from '@/lib/types/api'
@@ -25,14 +28,16 @@ export const conversationsApi = {
   },
   detail: async (id: string) =>
     (await apiClient.get<ConversationDetail>(`/conversations/${id}/detail`)).data,
-  uploadFile: async (id: string, file: File) => {
+  uploadFiles: async (id: string, files: File[], docRole: DocumentRole) => {
     const form = new FormData()
-    form.append('file', file)
+    files.forEach((f) => form.append('files', f))
+    form.append('doc_role', docRole)
     return (
       await apiClient.post<{
         documents: DocumentItem[]
         total_char_count: number
         modules: KnowledgeModule[]
+        reference_profile: ReferenceProfile | null
       }>(`/conversations/${id}/documents`, form)
     ).data
   },
@@ -42,6 +47,7 @@ export const conversationsApi = {
         documents: DocumentItem[]
         total_char_count: number
         modules: KnowledgeModule[]
+        reference_profile: ReferenceProfile | null
       }>(`/conversations/${conversationId}/documents/${docId}`)
     ).data,
 }
@@ -76,4 +82,6 @@ export const quizSetsApi = {
         `/quiz-sets/${quizSetId}/questions/${questionId}/retry-grade`
       )
     ).data,
+  resume: async (quizSetId: string) =>
+    (await apiClient.post<QuizSetSummary>(`/quiz-sets/${quizSetId}/resume`)).data,
 }

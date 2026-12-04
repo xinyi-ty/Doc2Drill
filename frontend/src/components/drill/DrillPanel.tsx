@@ -16,6 +16,7 @@ import {
 import { useEffect, useState } from 'react'
 import {
   useQuizSet,
+  useResumeQuizSet,
   useRetryGrade,
   useSubmitAnswer,
 } from '@/lib/hooks/use-workspace'
@@ -31,6 +32,7 @@ const QUESTION_TYPE_LABELS: Record<QuestionDetail['question_type'], string> = {
 
 export function DrillPanel() {
   const {
+    activeConversationId,
     activeQuizSetId,
     isDrillFullscreen,
     toggleDrillFullscreen,
@@ -40,6 +42,7 @@ export function DrillPanel() {
   const { data, isLoading } = useQuizSet(activeQuizSetId)
   const submitAnswer = useSubmitAnswer(activeQuizSetId)
   const retryGrade = useRetryGrade(activeQuizSetId)
+  const resumeQuiz = useResumeQuizSet(activeConversationId)
 
   const [currentIndex, setCurrentIndex] = useState(0)
   const [drafts, setDrafts] = useState<Record<string, string | string[]>>({})
@@ -115,11 +118,13 @@ export function DrillPanel() {
             {data?.quiz_set.title ?? '加载题集中...'}
           </h2>
           <p className="text-xs text-slate-500">
-            {data?.quiz_set.status === 'ready'
+            {data?.quiz_set.status === 'ready' || data?.quiz_set.status === 'partial_failed'
               ? `第 ${Math.min(currentIndex + 1, questions.length)} / ${questions.length} 题`
               : data?.quiz_set.status === 'failed'
                 ? '出题失败'
-                : 'Agent 2 正在后台出题...'}
+                : data?.quiz_set.total_batches
+                  ? `Agent 2 出题中 (${data.quiz_set.completed_batches}/${data.quiz_set.total_batches} 批)...`
+                  : 'Agent 2 正在后台出题...'}
           </p>
         </div>
 
@@ -148,16 +153,30 @@ export function DrillPanel() {
       </header>
 
       {/* Body */}
-      {isLoading || data?.quiz_set.status === 'generating' ? (
+      {isLoading || (data?.quiz_set.status === 'generating' && questions.length === 0) ? (
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-slate-500">
           <Loader2 className="mb-3 h-6 w-6 animate-spin text-teal-600" />
-          <p>Agent 2 正在按知识模块精读资料并生成题目...</p>
+          <p>
+            Agent 2 正在分批并发出题
+            {data?.quiz_set.total_batches
+              ? `（已完成 ${data.quiz_set.completed_batches} / ${data.quiz_set.total_batches} 批）`
+              : '...'}
+          </p>
           <p className="mt-1 text-xs text-slate-400">完成后将自动展示题目</p>
         </div>
-      ) : data?.quiz_set.status === 'failed' ? (
-        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-rose-600">
-          <AlertCircle className="mb-2 h-6 w-6" />
+      ) : data?.quiz_set.status === 'failed' && questions.length === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-rose-600">
+          <AlertCircle className="h-6 w-6" />
           <p>题集生成失败：{data.quiz_set.error_message || '未知错误'}</p>
+          <button
+            type="button"
+            onClick={() => resumeQuiz.mutate(data.quiz_set.id)}
+            disabled={resumeQuiz.isPending}
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            继续生成（断点续传）
+          </button>
         </div>
       ) : !currentQuestion ? (
         <div className="flex flex-1 items-center justify-center text-sm text-slate-400">
@@ -165,6 +184,20 @@ export function DrillPanel() {
         </div>
       ) : (
         <div className="flex flex-1 flex-col overflow-hidden">
+          {data?.quiz_set.status === 'partial_failed' && (
+            <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800">
+              <span>{data.quiz_set.error_message || '部分批次尚未完成'}</span>
+              <button
+                type="button"
+                onClick={() => resumeQuiz.mutate(data.quiz_set.id)}
+                disabled={resumeQuiz.isPending}
+                className="inline-flex items-center gap-1 rounded bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-700"
+              >
+                <RefreshCw className="h-3 w-3" />
+                继续生成
+              </button>
+            </div>
+          )}
           {/* Question Navigator Pills */}
           <div className="flex flex-wrap gap-1.5 border-b border-slate-200 bg-white px-4 py-2.5">
             {questions.map((q, idx) => {

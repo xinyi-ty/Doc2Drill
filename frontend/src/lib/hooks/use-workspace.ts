@@ -8,6 +8,7 @@ import {
   settingsApi,
 } from '@/lib/api/endpoints'
 import { QUERY_KEYS } from '@/lib/api/query-keys'
+import type { DocumentRole } from '@/lib/types/api'
 
 export function useSettings() {
   return useQuery({
@@ -81,21 +82,25 @@ export function useDeleteConversation() {
   })
 }
 
-export function useUploadDocument(conversationId: string | null) {
+export function useUploadDocuments(conversationId: string | null) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (file: File) => {
+    mutationFn: ({ files, docRole }: { files: File[]; docRole: DocumentRole }) => {
       if (!conversationId) throw new Error('请先选择或新建对话')
-      return conversationsApi.uploadFile(conversationId, file)
+      return conversationsApi.uploadFiles(conversationId, files, docRole)
     },
-    onSuccess: () => {
+    onSuccess: (_, { docRole }) => {
       if (conversationId) {
         queryClient.invalidateQueries({
           queryKey: QUERY_KEYS.conversationDetail(conversationId),
         })
         queryClient.invalidateQueries({ queryKey: QUERY_KEYS.conversations })
       }
-      toast.success('资料已上传并完成模块规划')
+      toast.success(
+        docRole === 'reference_bank'
+          ? '参考题库已上传并完成风格提炼'
+          : '资料已上传并完成两阶段模块规划'
+      )
     },
     onError: (err: unknown) => {
       toast.error(getApiErrorMessage(err, '上传资料失败'))
@@ -207,6 +212,25 @@ export function useRetryGrade(quizSetId: string | null) {
     },
     onError: (err: unknown) => {
       toast.error(getApiErrorMessage(err, '重新批改失败'))
+    },
+  })
+}
+
+export function useResumeQuizSet(conversationId: string | null) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (quizSetId: string) => quizSetsApi.resume(quizSetId),
+    onSuccess: (qs) => {
+      if (conversationId) {
+        queryClient.invalidateQueries({
+          queryKey: QUERY_KEYS.conversationDetail(conversationId),
+        })
+      }
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.quizSet(qs.id) })
+      toast.success('已触发断点续传，正在补跑未完成批次')
+    },
+    onError: (err: unknown) => {
+      toast.error(getApiErrorMessage(err, '继续生成失败'))
     },
   })
 }

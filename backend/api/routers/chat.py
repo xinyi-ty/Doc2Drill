@@ -13,9 +13,14 @@ from api.models import (
     KnowledgeModuleResponse,
     MessageResponse,
     QuizSetSummaryResponse,
+    ReferenceProfileResponse,
 )
-from api.quiz_service import spawn_quiz_generation
-from doc2drill.agents.planner import replan_modules, route_chat_message
+from api.quiz_service import create_batches_for_plan, spawn_quiz_generation
+from doc2drill.agents.planner import (
+    extract_reference_profile,
+    replan_modules,
+    route_chat_message,
+)
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, NotFoundError
 
@@ -64,12 +69,20 @@ async def send_chat_message(
         if decision.intent == "delete_document" and decision.target_doc_ids:
             async with get_connection() as conn:
                 placeholders = ",".join("?" for _ in decision.target_doc_ids)
+                role_cur = await conn.execute(
+                    f"SELECT DISTINCT doc_role FROM documents WHERE conversation_id = ? AND id IN ({placeholders})",
+                    (conversation_id, *decision.target_doc_ids),
+                )
+                deleted_roles = {r["doc_role"] for r in await role_cur.fetchall()}
                 await conn.execute(
                     f"DELETE FROM documents WHERE conversation_id = ? AND id IN ({placeholders})",
                     (conversation_id, *decision.target_doc_ids),
                 )
                 await conn.commit()
-            await replan_modules(conversation_id)
+            if "study_material" in deleted_roles:
+                await replan_modules(conversation_id)
+            if "reference_bank" in deleted_roles:
+                await extract_reference_profile(conversation_id)
 
         if decision.intent == "generate_quiz" and decision.quiz_plan is not None:
             quiz_set_id = str(uuid.uuid4())
@@ -78,8 +91,8 @@ async def send_chat_message(
             async with get_connection() as conn:
                 await conn.execute(
                     """
-                    INSERT INTO quiz_sets (id, conversation_id, title, total_count, status, created_at)
-                    VALUES (?, ?, ?, ?, 'generating', ?)
+                    INSERT INTO quiz_sets (id, conversation_id, title, total_count, completed_batches, total_batches, status, created_at)
+                    VALUES (?, ?, ?, ?, 0, 0, 'generating', ?)
                     """,
                     (
                         quiz_set_id,
@@ -91,11 +104,17 @@ async def send_chat_message(
                 )
                 await conn.commit()
 
+            total_batches = await create_batches_for_plan(
+                quiz_set_id, decision.quiz_plan
+            )
+
             quiz_set_summary = QuizSetSummaryResponse(
                 id=quiz_set_id,
                 conversation_id=conversation_id,
                 title=decision.quiz_plan.title,
                 total_count=total_count,
+                completed_batches=0,
+                total_batches=total_batches,
                 status="generating",
                 error_message=None,
                 created_at=now_user,
@@ -134,13 +153,13 @@ async def send_chat_message(
             await conn.commit()
 
             doc_cur = await conn.execute(
-                "SELECT id, conversation_id, filename, char_count, created_at FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
+                "SELECT id, conversation_id, filename, doc_role, char_count, created_at FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
                 (conversation_id,),
             )
             docs = [DocumentResponse(**dict(r)) for r in await doc_cur.fetchall()]
 
             mod_cur = await conn.execute(
-                "SELECT id, conversation_id, title, summary, source_doc_ids, sort_order, created_at FROM knowledge_modules WHERE conversation_id = ? ORDER BY sort_order ASC",
+                "SELECT id, conversation_id, title, summary, source_doc_ids, source_chunk_ids, sort_order, created_at FROM knowledge_modules WHERE conversation_id = ? ORDER BY sort_order ASC",
                 (conversation_id,),
             )
             modules = [
@@ -150,11 +169,27 @@ async def send_chat_message(
                     title=r["title"],
                     summary=r["summary"],
                     source_doc_ids=json.loads(r["source_doc_ids"]),
+                    source_chunk_ids=json.loads(r["source_chunk_ids"] or "[]"),
                     sort_order=r["sort_order"],
                     created_at=r["created_at"],
                 )
                 for r in await mod_cur.fetchall()
             ]
+
+            ref_cur = await conn.execute(
+                "SELECT style_summary, covered_topics, updated_at FROM reference_profiles WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            ref_row = await ref_cur.fetchone()
+            ref_profile = (
+                ReferenceProfileResponse(
+                    style_summary=ref_row["style_summary"],
+                    covered_topics=json.loads(ref_row["covered_topics"]),
+                    updated_at=ref_row["updated_at"],
+                )
+                if ref_row
+                else None
+            )
 
         if quiz_set_id is not None and decision.quiz_plan is not None:
             spawn_quiz_generation(quiz_set_id, conversation_id, decision.quiz_plan)
@@ -180,6 +215,7 @@ async def send_chat_message(
             ),
             modules=modules,
             documents=docs,
+            reference_profile=ref_profile,
             quiz_set=quiz_set_summary,
         )
     except HTTPException:

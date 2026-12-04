@@ -1,6 +1,7 @@
 'use client'
 
 import {
+  BookMarked,
   BookOpen,
   ChevronDown,
   ChevronUp,
@@ -8,6 +9,7 @@ import {
   Layers,
   Loader2,
   Paperclip,
+  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -18,10 +20,13 @@ import remarkGfm from 'remark-gfm'
 import {
   useConversationDetail,
   useDeleteDocument,
+  useResumeQuizSet,
   useSendChatMessage,
-  useUploadDocument,
+  useSettings,
+  useUploadDocuments,
 } from '@/lib/hooks/use-workspace'
 import { useWorkspaceStore } from '@/lib/stores/workspace-store'
+import type { DocumentRole } from '@/lib/types/api'
 
 interface ChatWorkspaceProps {
   conversationId: string | null
@@ -33,9 +38,11 @@ export function ChatWorkspace({
   onCreateConversation,
 }: ChatWorkspaceProps) {
   const { data: detail, isLoading } = useConversationDetail(conversationId)
-  const uploadDoc = useUploadDocument(conversationId)
+  const { data: settings } = useSettings()
+  const uploadDocs = useUploadDocuments(conversationId)
   const deleteDoc = useDeleteDocument(conversationId)
   const sendMessage = useSendChatMessage(conversationId)
+  const resumeQuiz = useResumeQuizSet(conversationId)
 
   const {
     activeQuizSetId,
@@ -45,7 +52,8 @@ export function ChatWorkspace({
   } = useWorkspaceStore()
 
   const [input, setInput] = useState('')
-  const fileInputRef = useRef<HTMLInputElement>(null)
+  const studyFileInputRef = useRef<HTMLInputElement>(null)
+  const refFileInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -83,12 +91,17 @@ export function ChatWorkspace({
     sendMessage.mutate(text)
   }
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-    uploadDoc.mutate(file)
+  const handleFilesChange = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    docRole: DocumentRole
+  ) => {
+    const selected = Array.from(e.target.files ?? [])
+    if (selected.length === 0) return
+    uploadDocs.mutate({ files: selected, docRole })
     e.target.value = ''
   }
+
+  const maxChars = settings?.max_conversation_chars ?? 250000
 
   const quizSetMap = new Map(
     (detail?.quiz_sets ?? []).map((qs) => [qs.id, qs])
@@ -106,8 +119,8 @@ export function ChatWorkspace({
             </span>
             {detail && (
               <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-xs text-slate-600">
-                {detail.documents.length} 份资料 · {detail.total_char_count} / 10,000 字 ·{' '}
-                {detail.modules.length} 个模块
+                {detail.documents.length} 份文件 · {detail.total_char_count.toLocaleString()} /{' '}
+                {maxChars.toLocaleString()} 字 · {detail.modules.length} 个模块
               </span>
             )}
           </div>
@@ -134,22 +147,31 @@ export function ChatWorkspace({
             <div className="flex flex-wrap items-center gap-1.5">
               {detail.documents.length === 0 ? (
                 <span className="text-xs text-slate-400">
-                  暂未上传学习资料（点击下方回形针图标上传 .txt / .md）
+                  暂未上传资料（支持 .pdf / .docx / .pptx / .md / .txt，可批量上传）
                 </span>
               ) : (
                 detail.documents.map((doc) => (
                   <span
                     key={doc.id}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700"
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs ${
+                      doc.doc_role === 'reference_bank'
+                        ? 'border-indigo-200 bg-indigo-50/70 text-indigo-800'
+                        : 'border-slate-200 bg-white text-slate-700'
+                    }`}
                   >
-                    <FileText className="h-3.5 w-3.5 text-slate-400" />
+                    <FileText className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                    {doc.doc_role === 'reference_bank' && (
+                      <span className="rounded bg-indigo-600 px-1 py-0.5 text-[10px] text-white">
+                        参考题库
+                      </span>
+                    )}
                     <span className="max-w-44 truncate">{doc.filename}</span>
-                    <span className="text-slate-400">({doc.char_count}字)</span>
+                    <span className="opacity-60">({doc.char_count}字)</span>
                     <button
                       type="button"
                       onClick={() => deleteDoc.mutate(doc.id)}
                       disabled={deleteDoc.isPending}
-                      title="删除资料并重新规划模块"
+                      title="删除文件"
                       className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
                     >
                       <Trash2 className="h-3 w-3" />
@@ -158,6 +180,13 @@ export function ChatWorkspace({
                 ))
               )}
             </div>
+
+            {detail.reference_profile && (
+              <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-3 py-1.5 text-xs text-indigo-900">
+                <span className="font-medium">参考题库风格：</span>
+                {detail.reference_profile.style_summary}
+              </div>
+            )}
 
             {/* Agent 1 Knowledge Modules */}
             {detail.modules.length > 0 && (
@@ -224,44 +253,72 @@ export function ChatWorkspace({
                   </div>
 
                   {msg.message_type === 'quiz_card' && msg.quiz_set_id && (
-                    <button
-                      type="button"
-                      onClick={() => openQuizSet(msg.quiz_set_id!)}
-                      className={`mt-3 flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left transition ${
+                    <div
+                      className={`mt-3 rounded-xl border p-3 transition ${
                         activeQuizSetId === msg.quiz_set_id
                           ? 'border-teal-500 bg-teal-50'
                           : 'border-slate-200 bg-white hover:border-teal-400 hover:bg-teal-50/40'
                       }`}
                     >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <div className="rounded-lg bg-teal-600 p-2 text-white">
-                          <Sparkles className="h-4 w-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-slate-900">
-                            {quizSet?.title ?? '练习题集'}
-                          </div>
-                          <div className="text-xs text-slate-500">
-                            共 {quizSet?.total_count ?? '?'} 题 · 点击在右侧展开刷题
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${
-                          quizSet?.status === 'ready'
-                            ? 'bg-emerald-100 text-emerald-700'
-                            : quizSet?.status === 'failed'
-                              ? 'bg-rose-100 text-rose-700'
-                              : 'bg-amber-100 text-amber-700'
-                        }`}
+                      <button
+                        type="button"
+                        onClick={() => openQuizSet(msg.quiz_set_id!)}
+                        className="flex w-full items-center justify-between gap-3 text-left"
                       >
-                        {quizSet?.status === 'ready'
-                          ? '已就绪'
-                          : quizSet?.status === 'failed'
-                            ? '生成失败'
-                            : '出题中...'}
-                      </span>
-                    </button>
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <div className="rounded-lg bg-teal-600 p-2 text-white">
+                            <Sparkles className="h-4 w-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-slate-900">
+                              {quizSet?.title ?? '练习题集'}
+                            </div>
+                            <div className="text-xs text-slate-500">
+                              {quizSet?.status === 'generating' && quizSet.total_batches > 0
+                                ? `已入库 ${quizSet.total_count} 题 · 批次 ${quizSet.completed_batches}/${quizSet.total_batches}`
+                                : `共 ${quizSet?.total_count ?? '?'} 题 · 点击在右侧展开刷题`}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${
+                            quizSet?.status === 'ready'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : quizSet?.status === 'partial_failed'
+                                ? 'bg-amber-100 text-amber-800'
+                                : quizSet?.status === 'failed'
+                                  ? 'bg-rose-100 text-rose-700'
+                                  : 'bg-amber-100 text-amber-700'
+                          }`}
+                        >
+                          {quizSet?.status === 'ready'
+                            ? '已就绪'
+                            : quizSet?.status === 'partial_failed'
+                              ? '部分完成'
+                              : quizSet?.status === 'failed'
+                                ? '生成失败'
+                                : '出题中...'}
+                        </span>
+                      </button>
+
+                      {(quizSet?.status === 'partial_failed' ||
+                        quizSet?.status === 'failed') && (
+                        <div className="mt-2 flex items-center justify-between border-t border-slate-100 pt-2 text-xs text-slate-600">
+                          <span className="truncate">
+                            {quizSet.error_message || '部分批次未完成'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => resumeQuiz.mutate(quizSet.id)}
+                            disabled={resumeQuiz.isPending}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            继续生成
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -269,12 +326,12 @@ export function ChatWorkspace({
           })
         )}
 
-        {(uploadDoc.isPending || deleteDoc.isPending || sendMessage.isPending) && (
+        {(uploadDocs.isPending || deleteDoc.isPending || sendMessage.isPending) && (
           <div className="flex items-center gap-2 text-xs text-slate-500">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
             <span>
-              {uploadDoc.isPending
-                ? '正在上传资料并由 Agent 1 规划知识模块...'
+              {uploadDocs.isPending
+                ? '正在解析文件并由 Agent 1 进行两阶段模块规划...'
                 : deleteDoc.isPending
                   ? '正在移除资料并重规划模块...'
                   : 'Agent 1 正在思考...'}
@@ -286,22 +343,40 @@ export function ChatWorkspace({
 
       {/* Input Area */}
       <footer className="border-t border-slate-200 bg-white p-3">
-        <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-xl border border-slate-300 bg-slate-50/50 p-2 focus-within:border-teal-600 focus-within:bg-white">
+        <div className="mx-auto flex max-w-3xl items-end gap-1.5 rounded-xl border border-slate-300 bg-slate-50/50 p-2 focus-within:border-teal-600 focus-within:bg-white">
           <input
-            ref={fileInputRef}
+            ref={studyFileInputRef}
             type="file"
-            accept=".txt,.md"
-            onChange={handleFileChange}
+            multiple
+            accept=".txt,.md,.pdf,.docx,.pptx"
+            onChange={(e) => handleFilesChange(e, 'study_material')}
+            className="hidden"
+          />
+          <input
+            ref={refFileInputRef}
+            type="file"
+            multiple
+            accept=".txt,.md,.pdf,.docx,.pptx"
+            onChange={(e) => handleFilesChange(e, 'reference_bank')}
             className="hidden"
           />
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploadDoc.isPending}
-            title="上传 .txt 或 .md 学习资料"
+            onClick={() => studyFileInputRef.current?.click()}
+            disabled={uploadDocs.isPending}
+            title="上传学习资料（支持 PDF / DOCX / PPTX / MD / TXT 多选）"
             className="rounded-lg p-2 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-40"
           >
             <Paperclip className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => refFileInputRef.current?.click()}
+            disabled={uploadDocs.isPending}
+            title="上传参考题库（历史真题/课后题，用于对齐出题风格并查重避雷）"
+            className="rounded-lg p-2 text-indigo-500 hover:bg-indigo-100/70 hover:text-indigo-700 disabled:opacity-40"
+          >
+            <BookMarked className="h-4 w-4" />
           </button>
 
           <textarea

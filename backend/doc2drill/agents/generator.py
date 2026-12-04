@@ -47,8 +47,11 @@ async def generate_module_questions(
     module_text: str,
     allocation: ModuleAllocation,
     style_notes: str = "",
+    reference_style: str = "",
+    covered_topics: list[str] | None = None,
+    avoid_stems: list[str] | None = None,
 ) -> list[GeneratedQuestion]:
-    """Generate structured questions for a single knowledge module."""
+    """Generate structured questions for a single knowledge module batch."""
     if allocation.total <= 0:
         return []
 
@@ -60,15 +63,31 @@ async def generate_module_questions(
         "2. single_choice / multiple_choice 必须提供 4 个选项（以 'A. '、'B. '、'C. '、'D. ' 开头），"
         "单选 correct_answer 填选项字母（如 'A'），多选 correct_answer 填字母数组（如 ['A', 'C']）。\n"
         "3. fill_blank 题干中使用 '______' 表示空缺，correct_answer 填标准答案。\n"
-        "4. short_answer 的 answer_hint 需简明列出采分要点，不要写长篇大论。"
+        "4. short_answer 的 answer_hint 需简明列出采分要点，不要写长篇大论。\n"
+        "5. 若提供了参考题库风格，请对齐其提问方式与干扰项设计风格，但严禁照抄已有原题或与避重题干重复。"
     )
+
+    avoid_block = ""
+    if avoid_stems:
+        joined = "\n".join(f"- {s}" for s in avoid_stems[:25])
+        avoid_block = f"\n【以下题目已生成或已存在，请勿重复】\n{joined}\n"
+
+    ref_block = ""
+    if reference_style or covered_topics:
+        topics_str = "、".join(covered_topics or [])
+        ref_block = (
+            f"\n【参考题库风格对齐】{reference_style or '常规'}\n"
+            f"【参考题库已有考点（尽量换角度考查）】{topics_str or '无'}\n"
+        )
 
     user_prompt = (
         f"【知识模块】{module_title}\n"
         f"【模块摘要】{module_summary}\n"
-        f"【题量要求】单选题 {allocation.single_choice} 题，多选题 {allocation.multiple_choice} 题，"
+        f"【本批次题量要求】单选题 {allocation.single_choice} 题，多选题 {allocation.multiple_choice} 题，"
         f"填空题 {allocation.fill_blank} 题，简答题 {allocation.short_answer} 题（共 {allocation.total} 题）。\n"
-        f"【侧重与风格】{allocation.focus or style_notes or '均衡覆盖核心概念与理解应用'}\n\n"
+        f"【侧重与风格】{allocation.focus or style_notes or '均衡覆盖核心概念与理解应用'}\n"
+        f"{ref_block}"
+        f"{avoid_block}\n"
         f"【模块参考资料原文】\n{module_text}"
     )
 

@@ -14,6 +14,7 @@ from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.grader import GradingOutput
 from doc2drill.agents.planner import (
     ChatRouteDecision,
+    ChunkSummaryOutput,
     ModuleAllocation,
     ModulePlanOutput,
     PlannedModule,
@@ -60,29 +61,33 @@ async def test_document_upload_limits_and_replan(
     conv_res = await client.post("/api/conversations", json={"title": "OS 学习"})
     conv_id = conv_res.json()["id"]
 
-    # Reject non-txt/md files.
+    # Reject unsupported file extensions.
     bad_file = await client.post(
         f"/api/conversations/{conv_id}/documents",
-        files={"file": ("slides.pdf", b"hello", "application/pdf")},
+        files={"file": ("program.exe", b"hello", "application/octet-stream")},
     )
     assert bad_file.status_code == 400
 
-    # Reject oversized content (>10,000 chars).
+    # Reject oversized content (>250,000 chars).
     oversized = await client.post(
         f"/api/conversations/{conv_id}/documents",
-        data={"filename": "big.md", "content": "a" * 10_001},
+        data={"filename": "big.md", "content": "a" * 250_001},
     )
     assert oversized.status_code == 400
 
-    mock_plan = ModulePlanOutput(
-        modules=[
-            PlannedModule(title="进程管理", summary="进程与线程调度", source_doc_ids=[]),
-            PlannedModule(title="内存管理", summary="分页与分段", source_doc_ids=[]),
-        ]
-    )
+    async def _mock_planner(system_prompt: str, user_prompt: str, schema_model, **kwargs):
+        if schema_model is ChunkSummaryOutput:
+            return ChunkSummaryOutput(summary="进程与内存管理摘要")
+        return ModulePlanOutput(
+            modules=[
+                PlannedModule(title="进程管理", summary="进程与线程调度", source_doc_ids=[]),
+                PlannedModule(title="内存管理", summary="分页与分段", source_doc_ids=[]),
+            ]
+        )
+
     with patch(
         "doc2drill.agents.planner.call_llm_structured",
-        new=AsyncMock(return_value=mock_plan),
+        side_effect=_mock_planner,
     ):
         up_res = await client.post(
             f"/api/conversations/{conv_id}/documents",
@@ -111,12 +116,16 @@ async def test_chat_quiz_generation_and_async_grading(
     conv_res = await client.post("/api/conversations", json={})
     conv_id = conv_res.json()["id"]
 
-    mock_plan = ModulePlanOutput(
-        modules=[PlannedModule(title="基础概念", summary="核心定义", source_doc_ids=[])]
-    )
+    async def _mock_planner(system_prompt: str, user_prompt: str, schema_model, **kwargs):
+        if schema_model is ChunkSummaryOutput:
+            return ChunkSummaryOutput(summary="TCP 握手摘要")
+        return ModulePlanOutput(
+            modules=[PlannedModule(title="基础概念", summary="核心定义", source_doc_ids=[])]
+        )
+
     with patch(
         "doc2drill.agents.planner.call_llm_structured",
-        new=AsyncMock(return_value=mock_plan),
+        side_effect=_mock_planner,
     ):
         up_res = await client.post(
             f"/api/conversations/{conv_id}/documents",
@@ -258,6 +267,6 @@ async def test_startup_recovery_resets_interrupted_tasks(tmp_path: Path) -> None
     assert qs_row is not None
     assert att_row is not None
     assert job_row is not None
-    assert qs_row["status"] == "failed"
+    assert qs_row["status"] == "partial_failed"
     assert att_row["grading_status"] == "queued"
     assert job_row["status"] == "queued"

@@ -60,9 +60,35 @@ CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     filename TEXT NOT NULL,
+    doc_role TEXT NOT NULL DEFAULT 'study_material',
     content_text TEXT NOT NULL,
+    doc_summary TEXT,
     char_count INTEGER NOT NULL,
     created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS document_chunks (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    heading_path TEXT NOT NULL DEFAULT '',
+    content_text TEXT NOT NULL,
+    chunk_summary TEXT NOT NULL DEFAULT '',
+    char_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS reference_profiles (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL UNIQUE,
+    style_summary TEXT NOT NULL,
+    covered_topics TEXT NOT NULL,
+    sample_stems TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
@@ -72,6 +98,7 @@ CREATE TABLE IF NOT EXISTS knowledge_modules (
     title TEXT NOT NULL,
     summary TEXT NOT NULL,
     source_doc_ids TEXT NOT NULL,
+    source_chunk_ids TEXT NOT NULL DEFAULT '[]',
     sort_order INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
@@ -93,15 +120,36 @@ CREATE TABLE IF NOT EXISTS quiz_sets (
     conversation_id TEXT NOT NULL,
     title TEXT NOT NULL,
     total_count INTEGER NOT NULL,
+    completed_batches INTEGER NOT NULL DEFAULT 0,
+    total_batches INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     error_message TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS quiz_batches (
+    id TEXT PRIMARY KEY,
+    quiz_set_id TEXT NOT NULL,
+    module_id TEXT NOT NULL,
+    module_title TEXT NOT NULL,
+    batch_index INTEGER NOT NULL,
+    single_choice_count INTEGER NOT NULL DEFAULT 0,
+    multiple_choice_count INTEGER NOT NULL DEFAULT 0,
+    fill_blank_count INTEGER NOT NULL DEFAULT 0,
+    short_answer_count INTEGER NOT NULL DEFAULT 0,
+    is_gap_fill INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (quiz_set_id) REFERENCES quiz_sets(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS questions (
     id TEXT PRIMARY KEY,
     quiz_set_id TEXT NOT NULL,
+    batch_id TEXT,
     module_id TEXT,
     module_title TEXT NOT NULL,
     question_type TEXT NOT NULL,
@@ -142,11 +190,39 @@ CREATE TABLE IF NOT EXISTS grading_jobs (
 """
 
 
+async def _ensure_column(
+    conn: aiosqlite.Connection, table: str, column: str, definition: str
+) -> None:
+    """Safely add a column to an existing SQLite table if missing."""
+    cursor = await conn.execute(f"PRAGMA table_info({table})")
+    cols = {row["name"] for row in await cursor.fetchall()}
+    if column not in cols:
+        await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 async def init_db() -> None:
-    """Create tables if missing and recover interrupted background tasks."""
+    """Create tables if missing, migrate columns, and recover interrupted tasks."""
     now = utc_now_iso()
     async with get_connection() as conn:
         await conn.executescript(SCHEMA_SQL)
+        await _ensure_column(
+            conn, "documents", "doc_role", "TEXT NOT NULL DEFAULT 'study_material'"
+        )
+        await _ensure_column(conn, "documents", "doc_summary", "TEXT")
+        await _ensure_column(
+            conn,
+            "knowledge_modules",
+            "source_chunk_ids",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )
+        await _ensure_column(
+            conn, "quiz_sets", "completed_batches", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(
+            conn, "quiz_sets", "total_batches", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(conn, "questions", "batch_id", "TEXT")
+
         # Recover grading jobs interrupted mid-flight on previous shutdown.
         await conn.execute(
             """
@@ -163,11 +239,19 @@ async def init_db() -> None:
             WHERE grading_status = 'grading'
             """
         )
-        # Mark interrupted quiz generation as failed so cards do not spin forever.
+        # Recover interrupted quiz generation batches for resume.
+        await conn.execute(
+            """
+            UPDATE quiz_batches
+            SET status = 'pending', updated_at = ?
+            WHERE status = 'running'
+            """,
+            (now,),
+        )
         await conn.execute(
             """
             UPDATE quiz_sets
-            SET status = 'failed', error_message = '服务重启中断，请重新发起出题'
+            SET status = 'partial_failed', error_message = '服务重启中断，可点击继续生成断点续传'
             WHERE status = 'generating'
             """
         )

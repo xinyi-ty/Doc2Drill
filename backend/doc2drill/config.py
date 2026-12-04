@@ -35,10 +35,25 @@ class DatabaseConfig(BaseModel):
 
 
 class DocumentsConfig(BaseModel):
-    """Document upload constraints."""
+    """Document upload and chunking constraints."""
 
-    max_conversation_chars: int = 10_000
-    allowed_extensions: list[str] = Field(default_factory=lambda: [".txt", ".md"])
+    max_conversation_chars: int = 250_000
+    allowed_extensions: list[str] = Field(
+        default_factory=lambda: [".txt", ".md", ".pdf", ".docx", ".pptx"]
+    )
+    chunk_size_chars: int = 4000
+    chunk_overlap_chars: int = 300
+
+
+class QuizGenerationConfig(BaseModel):
+    """Batch quiz generation and deduplication settings."""
+
+    min_questions: int = 1
+    max_questions: int = 200
+    batch_size: int = 8
+    max_concurrent_batches: int = 3
+    dedup_similarity_threshold: float = 0.78
+    max_gap_fill_rounds: int = 2
 
 
 class LLMRuntimeConfig(BaseModel):
@@ -64,6 +79,7 @@ class ProjectConfig(BaseModel):
     app: AppConfig = Field(default_factory=AppConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     documents: DocumentsConfig = Field(default_factory=DocumentsConfig)
+    quiz_generation: QuizGenerationConfig = Field(default_factory=QuizGenerationConfig)
     llm: LLMRuntimeConfig = Field(default_factory=LLMRuntimeConfig)
     grading_worker: GradingWorkerConfig = Field(default_factory=GradingWorkerConfig)
 
