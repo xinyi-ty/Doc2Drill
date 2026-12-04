@@ -94,6 +94,8 @@ class QuizSetSummaryResponse(BaseModel):
     total_count: int
     completed_batches: int = 0
     total_batches: int = 0
+    review_rejected_count: int = 0
+    review_discarded_count: int = 0
     status: Literal["generating", "ready", "partial_failed", "failed"]
     error_message: Optional[str] = None
     created_at: str
@@ -136,6 +138,14 @@ class RubricPointResponse(BaseModel):
     weight: int
 
 
+class SourceCitationResponse(BaseModel):
+    """Source citation returned when Agent 3 invoked search_source_chunks."""
+
+    filename: str
+    heading_path: str = ""
+    excerpt: str
+
+
 class QuestionAttemptResponse(BaseModel):
     """Latest attempt and grading state for a question."""
 
@@ -149,6 +159,8 @@ class QuestionAttemptResponse(BaseModel):
     explanation: Optional[str] = None
     hit_points: list[str] = Field(default_factory=list)
     missed_points: list[str] = Field(default_factory=list)
+    used_tool_lookup: bool = False
+    source_citations: list[SourceCitationResponse] = Field(default_factory=list)
     error_message: Optional[str] = None
     submitted_at: Optional[str] = None
     graded_at: Optional[str] = None
@@ -264,3 +276,47 @@ class LocalExportResponse(BaseModel):
     file_path: str
     filename: str
     question_count: int
+
+
+class QuizReviewLogResponse(BaseModel):
+    """Single review/revision log entry from the Generator-Critic loop."""
+
+    id: str
+    module_title: str
+    revision_round: int
+    question_stem: str
+    passed: bool
+    rejection_reason: Optional[str] = None
+    action_taken: str
+    created_at: str
+
+
+class QuizReviewSummaryResponse(BaseModel):
+    """Review logs and rejection/discard counts for a quiz set."""
+
+    quiz_set_id: str
+    rejected_count: int
+    discarded_count: int
+    logs: list[QuizReviewLogResponse]
+
+
+class WeaknessModuleResponse(BaseModel):
+    """Weakness summary for a single knowledge module."""
+
+    module_id: Optional[str] = None
+    module_title: str
+    answered_count: int
+    correct_count: int
+    accuracy: float
+    avg_score: float
+    mastery_level: Literal["untested", "weak", "moderate", "mastered"]
+    recommended_weight: float
+    top_missed_points: list[str] = Field(default_factory=list)
+
+
+class WeaknessProfileResponse(BaseModel):
+    """Conversation-level personal weakness profile."""
+
+    conversation_id: str
+    total_answered: int
+    modules: list[WeaknessModuleResponse]

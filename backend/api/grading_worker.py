@@ -143,6 +143,14 @@ class GradingWorker:
                 },
             )
             now = utc_now_iso()
+            citations_json = (
+                json.dumps(
+                    [c.model_dump() for c in result.source_citations],
+                    ensure_ascii=False,
+                )
+                if result.source_citations
+                else None
+            )
             async with get_connection() as conn:
                 await conn.execute(
                     """
@@ -154,6 +162,8 @@ class GradingWorker:
                         explanation = ?,
                         hit_points = ?,
                         missed_points = ?,
+                        used_tool_lookup = ?,
+                        source_citations = ?,
                         error_message = NULL,
                         graded_at = ?
                     WHERE id = ?
@@ -164,6 +174,8 @@ class GradingWorker:
                         result.explanation,
                         json.dumps(result.hit_points, ensure_ascii=False),
                         json.dumps(result.missed_points, ensure_ascii=False),
+                        1 if result.used_tool_lookup else 0,
+                        citations_json,
                         now,
                         job["attempt_id"],
                     ),

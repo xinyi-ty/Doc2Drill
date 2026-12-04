@@ -311,3 +311,19 @@ export function useConversationReview(
     enabled: !!conversationId,
   })
 }
+
+export function useWeaknessProfile(conversationId: string | null) {
+  return useQuery({
+    queryKey: QUERY_KEYS.conversationWeakness(conversationId ?? ''),
+    queryFn: () => reviewApi.weaknessProfile(conversationId!),
+    enabled: !!conversationId,
+  })
+}
+
+export function useQuizReviewLogs(quizSetId: string | null, enabled = false) {
+  return useQuery({
+    queryKey: QUERY_KEYS.quizReviewLogs(quizSetId ?? ''),
+    queryFn: () => quizSetsApi.reviewLogs(quizSetId!),
+    enabled: !!quizSetId && enabled,
+  })
+}

@@ -7,7 +7,10 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from doc2drill.llm_client import call_llm_structured
+from doc2drill.config import get_project_config
+from doc2drill.database import get_connection
+from doc2drill.dedup import retrieve_top_chunks
+from doc2drill.llm_client import call_llm_structured, call_llm_structured_with_tools
 
 WHITESPACE_RE = re.compile(r"\s+")
 PUNCT_TRANS = str.maketrans(
@@ -27,6 +30,14 @@ PUNCT_TRANS = str.maketrans(
 )
 
 
+class SourceCitation(BaseModel):
+    """Source document citation retrieved by Agent 3 during grading."""
+
+    filename: str
+    heading_path: str = ""
+    excerpt: str = Field(..., description="支撑判分的原文关键句摘录")
+
+
 class GradingOutput(BaseModel):
     """Structured grading output returned by Agent 3."""
 
@@ -40,6 +51,13 @@ class GradingOutput(BaseModel):
     )
     explanation: str = Field(
         ..., min_length=1, description="150字以内的简洁判分说明与核心解析"
+    )
+    source_citations: list[SourceCitation] = Field(
+        default_factory=list,
+        description="若调用了原文检索工具核实，列出引用的原文出处",
+    )
+    used_tool_lookup: bool = Field(
+        default=False, description="系统自动标记是否实际触发了工具检索"
     )
 
 
@@ -104,6 +122,64 @@ def try_local_grade(
     return None
 
 
+SEARCH_CHUNKS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_source_chunks",
+        "description": (
+            "检索当前学习资料的原始切片内容。仅当遇到用户给出了偏门但可能正确的等价表述、"
+            "跨章节推导或对当前答案线索置信度较低时调用，以核实原文依据。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "检索关键词或概念描述",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "返回切片数量，默认 4",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+async def _execute_chunk_search(conversation_id: str, args: dict[str, Any]) -> str:
+    query = str(args.get("query") or "").strip()
+    top_k = max(1, min(6, int(args.get("top_k") or 4)))
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT c.heading_path, c.content_text, d.filename
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.conversation_id = ? AND d.doc_role = 'study_material'
+            """,
+            (conversation_id,),
+        )
+        all_chunks = [dict(r) for r in await cur.fetchall()]
+
+    if not all_chunks:
+        return "（当前对话没有可用的原始学习资料切片）"
+
+    top = retrieve_top_chunks(query or "核心概念", all_chunks, top_k=top_k)
+    return json.dumps(
+        [
+            {
+                "filename": c["filename"],
+                "heading_path": c["heading_path"] or "正文",
+                "content_text": c["content_text"][:1500],
+            }
+            for c in top
+        ],
+        ensure_ascii=False,
+    )
+
+
 async def grade_attempt(
     question_type: str,
     stem: str,
@@ -114,10 +190,12 @@ async def grade_attempt(
     rubric_points: Optional[list[dict[str, Any]]] = None,
     usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> GradingOutput:
-    """Grade a single attempt or generate concise explanation for an incorrect choice."""
+    """Grade a single attempt with optional autonomous source lookup via Tool Use."""
     system_prompt = (
-        "你是 DOC2Drill 的异步批改与解析专家（Agent 3）。请仅根据题干、标准答案与答案线索，"
-        "对用户作答进行客观判分与简明解析。\n"
+        "你是 DOC2Drill 的异步批改与解析专家（Agent 3）。请先依据题干、标准答案与答案线索进行判分；"
+        "常规情况下直接输出结论以节省开销。若遇到用户给出教材中偏门但可能正确的等价表述、跨章节推导，"
+        "或你对判分置信度较低时，可自主调用 search_source_chunks 工具回查原始资料核实后再做最终判定，"
+        "并在 source_citations 中附上原文出处。\n"
         "严格要求：\n"
         "1. 完全正确 verdict='correct'，score=100。\n"
         "2. 简答/多选/多空答对部分要点 verdict='partial'，score 取 1~99；错误 verdict='incorrect'，score=0。\n"
@@ -139,6 +217,24 @@ async def grade_attempt(
         f"【结构化采分点 Rubric】{rubric_text}\n"
         f"【用户作答】{json.dumps(user_answer, ensure_ascii=False)}"
     )
+
+    conv_id = (usage_context or {}).get("conversation_id")
+    worker_cfg = get_project_config().grading_worker
+    if conv_id and worker_cfg.enable_tool_lookup:
+        result, used_tools = await call_llm_structured_with_tools(
+            system_prompt,
+            user_prompt,
+            GradingOutput,
+            tools=[SEARCH_CHUNKS_TOOL],
+            tool_executor=lambda _name, args: _execute_chunk_search(conv_id, args),
+            role="agent3",
+            temperature=0.1,
+            max_tokens=1024,
+            max_tool_rounds=worker_cfg.max_tool_rounds,
+            usage_context=usage_context,
+        )
+        result.used_tool_lookup = used_tools
+        return result
 
     return await call_llm_structured(
         system_prompt,

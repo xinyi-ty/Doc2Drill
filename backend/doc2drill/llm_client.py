@@ -5,7 +5,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Optional, Type, TypeVar
+from typing import Any, Awaitable, Callable, Optional, Type, TypeVar
 
 from loguru import logger
 from openai import (
@@ -255,6 +255,122 @@ async def call_llm_structured(
                 if attempt >= max_retries:
                     break
                 # Feed validation failure back to the model for targeted repair.
+                messages.append({"role": "assistant", "content": raw})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"上一次输出的 JSON 校验失败，错误信息：{last_error}\n"
+                            "请严格按照 Schema 修复并仅输出合法 JSON 对象。"
+                        ),
+                    }
+                )
+        raise ExternalServiceError(f"模型输出结构化 JSON 连续失败: {last_error}")
+    finally:
+        await client.close()
+
+
+async def call_llm_structured_with_tools(
+    system_prompt: str,
+    user_prompt: str,
+    schema_model: Type[T],
+    *,
+    tools: list[dict[str, Any]],
+    tool_executor: Callable[[str, dict[str, Any]], Awaitable[str]],
+    role: str = "default",
+    temperature: float = 0.1,
+    max_tokens: int = 1024,
+    max_tool_rounds: int = 2,
+    usage_context: Optional[dict[str, Optional[str]]] = None,
+) -> tuple[T, bool]:
+    """Invoke LLM with optional tool-use loop, then validate final structured JSON."""
+    cfg = await get_llm_config(role)
+    timeout_sec = get_project_config().llm.request_timeout_sec
+    client = AsyncOpenAI(
+        api_key=cfg.api_key, base_url=cfg.base_url, timeout=timeout_sec
+    )
+    schema_hint = json.dumps(schema_model.model_json_schema(), ensure_ascii=False)
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                f"{system_prompt}\n\n"
+                "当不需要调用工具或工具调用核实完毕后，必须严格输出合法的 JSON 对象，不要包含额外解释。"
+                f"输出必须符合以下 JSON Schema：\n{schema_hint}"
+            ),
+        },
+        {"role": "user", "content": user_prompt},
+    ]
+
+    used_tools = False
+    last_error = ""
+    try:
+        for round_idx in range(max_tool_rounds + 2):
+            try:
+                t0 = time.perf_counter()
+                kwargs: dict[str, Any] = {
+                    "model": cfg.model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }
+                if round_idx < max_tool_rounds:
+                    kwargs["tools"] = tools
+                    kwargs["tool_choice"] = "auto"
+                response = await client.chat.completions.create(**kwargs)
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                await _record_usage(
+                    role, cfg.model, response.usage, latency_ms, usage_context
+                )
+            except Doc2DrillError:
+                raise
+            except Exception as exc:
+                exc_cls, msg = classify_error(exc)
+                raise exc_cls(msg) from exc
+
+            choice_msg = response.choices[0].message
+            tool_calls = getattr(choice_msg, "tool_calls", None)
+            if tool_calls and round_idx < max_tool_rounds:
+                used_tools = True
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": choice_msg.content or "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments,
+                                },
+                            }
+                            for tc in tool_calls
+                        ],
+                    }
+                )
+                for tc in tool_calls:
+                    try:
+                        args = json.loads(tc.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    tool_result = await tool_executor(tc.function.name, args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": tool_result,
+                        }
+                    )
+                continue
+
+            raw = choice_msg.content or ""
+            cleaned = clean_thinking_content(raw)
+            try:
+                data = json.loads(cleaned)
+                return schema_model.model_validate(data), used_tools
+            except (json.JSONDecodeError, ValidationError) as parse_exc:
+                last_error = str(parse_exc)
                 messages.append({"role": "assistant", "content": raw})
                 messages.append(
                     {

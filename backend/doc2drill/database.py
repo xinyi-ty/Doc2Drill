@@ -125,10 +125,26 @@ CREATE TABLE IF NOT EXISTS quiz_sets (
     total_count INTEGER NOT NULL,
     completed_batches INTEGER NOT NULL DEFAULT 0,
     total_batches INTEGER NOT NULL DEFAULT 0,
+    review_rejected_count INTEGER NOT NULL DEFAULT 0,
+    review_discarded_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     error_message TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS quiz_review_logs (
+    id TEXT PRIMARY KEY,
+    quiz_set_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    module_title TEXT NOT NULL,
+    revision_round INTEGER NOT NULL DEFAULT 0,
+    question_stem TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    rejection_reason TEXT,
+    action_taken TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (quiz_set_id) REFERENCES quiz_sets(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS quiz_batches (
@@ -177,6 +193,8 @@ CREATE TABLE IF NOT EXISTS question_attempts (
     explanation TEXT,
     hit_points TEXT,
     missed_points TEXT,
+    used_tool_lookup INTEGER NOT NULL DEFAULT 0,
+    source_citations TEXT,
     error_message TEXT,
     submitted_at TEXT,
     graded_at TEXT,
@@ -256,6 +274,16 @@ async def init_db() -> None:
         )
         await _ensure_column(conn, "question_attempts", "hit_points", "TEXT")
         await _ensure_column(conn, "question_attempts", "missed_points", "TEXT")
+        await _ensure_column(
+            conn, "quiz_sets", "review_rejected_count", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(
+            conn, "quiz_sets", "review_discarded_count", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(
+            conn, "question_attempts", "used_tool_lookup", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(conn, "question_attempts", "source_citations", "TEXT")
 
         # Recover grading jobs interrupted mid-flight on previous shutdown.
         await conn.execute(

@@ -20,6 +20,7 @@ from doc2drill.agents.planner import (
     QuizDispatchPlan,
     ReferenceProfileOutput,
 )
+from doc2drill.config import get_project_config
 from doc2drill.database import init_db, set_db_path
 from doc2drill.dedup import find_duplicate_indices, retrieve_top_chunks
 from doc2drill.parsers import chunk_document
@@ -31,6 +32,7 @@ async def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
     monkeypatch.setenv("LLM_API_KEY", "sk-test-key")
     monkeypatch.setenv("LLM_DEFAULT_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(get_project_config().quiz_generation, "enable_reviewer", False)
     set_db_path(tmp_path / "test_part_b.db")
     await init_db()
     transport = ASGITransport(app=app)

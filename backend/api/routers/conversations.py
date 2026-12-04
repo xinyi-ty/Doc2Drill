@@ -232,9 +232,9 @@ async def get_conversation_detail(
 
             qs_cur = await conn.execute(
                 """
-                SELECT id, conversation_id, title, total_count, completed_batches, total_batches, status, error_message, created_at
-                FROM quiz_sets
-                WHERE conversation_id = ?
+                SELECT id, conversation_id, title, total_count, completed_batches, total_batches,
+                       review_rejected_count, review_discarded_count, status, error_message, created_at
+                FROM quiz_sets WHERE conversation_id = ?
                 ORDER BY created_at DESC
                 """,
                 (conversation_id,),

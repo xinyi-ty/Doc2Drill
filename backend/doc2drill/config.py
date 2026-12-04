@@ -57,6 +57,8 @@ class QuizGenerationConfig(BaseModel):
     batch_retry_base_delay_sec: float = 2.0
     dedup_similarity_threshold: float = 0.78
     max_gap_fill_rounds: int = 2
+    enable_reviewer: bool = True
+    max_review_revisions: int = 2
 
 
 class LLMRuntimeConfig(BaseModel):
@@ -76,6 +78,8 @@ class GradingWorkerConfig(BaseModel):
     worker_concurrency: int = 3
     max_auto_retries: int = 3
     retry_base_delay_sec: float = 2.0
+    enable_tool_lookup: bool = True
+    max_tool_rounds: int = 2
 
 
 class ExportConfig(BaseModel):

@@ -11,10 +11,13 @@ from api.models import (
     ReviewResponse,
     RoleUsageItem,
     UsageSummaryResponse,
+    WeaknessModuleResponse,
+    WeaknessProfileResponse,
     WrongQuestionItem,
 )
 from doc2drill.database import get_connection
 from doc2drill.exceptions import Doc2DrillError, NotFoundError
+from doc2drill.weakness import build_weakness_profile
 
 router = APIRouter()
 
@@ -182,3 +185,34 @@ async def get_conversation_review(
     except Exception as exc:
         logger.exception(f"Failed to fetch review data: {exc}")
         raise HTTPException(status_code=500, detail="获取错题复盘失败")
+
+
+@router.get(
+    "/conversations/{conversation_id}/weakness-profile",
+    response_model=WeaknessProfileResponse,
+)
+async def get_weakness_profile(conversation_id: str) -> WeaknessProfileResponse:
+    """Return personal weakness profile and recommended adaptive weights."""
+    try:
+        async with get_connection() as conn:
+            conv = await (
+                await conn.execute(
+                    "SELECT id FROM conversations WHERE id = ?", (conversation_id,)
+                )
+            ).fetchone()
+            if not conv:
+                raise NotFoundError("对话不存在")
+
+        profile = await build_weakness_profile(conversation_id)
+        return WeaknessProfileResponse(
+            conversation_id=conversation_id,
+            total_answered=profile["total_answered"],
+            modules=[WeaknessModuleResponse(**m) for m in profile["modules"]],
+        )
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to build weakness profile: {exc}")
+        raise HTTPException(status_code=500, detail="获取薄弱点画像失败")

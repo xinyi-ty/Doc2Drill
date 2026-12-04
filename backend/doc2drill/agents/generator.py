@@ -1,5 +1,6 @@
 """Agent 2: Module-level deep reading and structured question generation with Prompt Caching prefix."""
 
+import json
 from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, Field, model_validator
@@ -104,6 +105,53 @@ async def generate_module_questions(
         f"{avoid_block}"
     )
 
+    result = await call_llm_structured(
+        system_prompt,
+        user_prompt,
+        ModuleQuestionsOutput,
+        role="agent2",
+        max_tokens=4096,
+        max_retries=2,
+        usage_context=usage_context,
+    )
+    return result.questions
+
+
+async def rewrite_rejected_questions(
+    module_title: str,
+    module_summary: str,
+    module_text: str,
+    rejected_items: list[tuple[GeneratedQuestion, str]],
+    reference_style: str = "",
+    usage_context: Optional[dict[str, Optional[str]]] = None,
+) -> list[GeneratedQuestion]:
+    """Targeted rewrite of questions rejected by the Reviewer Agent."""
+    if not rejected_items:
+        return []
+
+    payload = [
+        {
+            "question_type": q.question_type,
+            "old_stem": q.stem,
+            "old_options": q.options,
+            "old_correct_answer": q.correct_answer,
+            "rejection_reason": reason,
+        }
+        for q, reason in rejected_items
+    ]
+    system_prompt = (
+        "你是 DOC2Drill 的出题专家（Agent 2）。以下题目在质检环节被驳回，"
+        "请严格依据给定的模块原文与驳回原因逐题重写，保留每题原定的 question_type，"
+        "确保不超纲、逻辑自洽、且不与参考题库实质撞题。\n\n"
+        f"【知识模块】{module_title}\n"
+        f"【模块摘要】{module_summary}\n"
+        f"【参考题库风格】{reference_style or '常规'}\n"
+        f"【模块参考资料原文】\n{module_text}"
+    )
+    user_prompt = (
+        f"请重写以下 {len(rejected_items)} 道被驳回的题目，并输出修复后的题目列表：\n"
+        f"{json.dumps(payload, ensure_ascii=False)}"
+    )
     result = await call_llm_structured(
         system_prompt,
         user_prompt,

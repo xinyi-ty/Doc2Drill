@@ -30,6 +30,8 @@ quiz_generation:
   batch_retry_base_delay_sec: 2.0
   dedup_similarity_threshold: 0.78
   max_gap_fill_rounds: 2
+  enable_reviewer: true
+  max_review_revisions: 2
 
 llm:
   request_timeout_sec: 120.0
@@ -43,6 +45,8 @@ grading_worker:
   worker_concurrency: 3
   max_auto_retries: 3
   retry_base_delay_sec: 2.0
+  enable_tool_lookup: true
+  max_tool_rounds: 2
 
 export:
   local_dir: exports

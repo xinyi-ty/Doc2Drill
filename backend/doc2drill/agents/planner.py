@@ -11,6 +11,7 @@ from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.dedup import retrieve_top_chunks
 from doc2drill.llm_client import call_llm_structured
+from doc2drill.weakness import build_weakness_profile, format_weakness_summary
 
 
 class ChunkSummaryOutput(BaseModel):
@@ -477,6 +478,8 @@ async def route_chat_message(
         for m in modules
     ]
     history_lines = [f"{m['role']}: {m['content']}" for m in recent_messages[-8:]]
+    weakness_profile = await build_weakness_profile(conversation_id)
+    weakness_text = format_weakness_summary(weakness_profile)
     max_q = get_project_config().quiz_generation.max_questions
 
     system_prompt = (
@@ -484,16 +487,18 @@ async def route_chat_message(
         "根据用户输入与当前资料库状态，判断意图并严格输出 JSON：\n"
         "1. intent = 'qa'：用户询问知识点、要求总结、或普通交流。请结合当前知识模块与检索到的原文切片认真回答（若尚未上传资料，如实说明并引导上传）。\n"
         "2. intent = 'delete_document'：用户明确要求删除某份已上传的资料或参考题库文件。在 target_doc_ids 中填入匹配到的资料 ID。\n"
-        "3. intent = 'generate_quiz'：用户要求出题/生成练习题/测试。必须满足：\n"
+        "3. intent = 'generate_quiz'：用户要求出题/生成练习题/自适应强化补题。必须满足：\n"
         "   - 若当前没有学习资料或知识模块，不可强行出题，应改为 intent = 'qa' 并提示先上传学习资料。\n"
         f"   - 单次总题量支持 1~{max_q} 题（默认 10~50 题，若用户指定了 50~200 题则按用户要求分配）。\n"
         "   - 支持题型：single_choice（单选）、multiple_choice（多选）、fill_blank（填空）、short_answer（简答）。\n"
-        "   - allocations 中的 module_id 必须严格使用下方提供的真实模块 ID。"
+        "   - allocations 中的 module_id 必须严格使用下方提供的真实模块 ID。\n"
+        "   - 若存在学习薄弱点画像且用户要求针对薄弱点出题/自适应巩固，请按建议权重提高低正确率模块的题量占比，并在 focus 中点明高频薄弱考点以生成变式题，同时对已熟练掌握模块降频或提升难度。"
     )
 
     user_prompt = (
         f"【已上传文件清单】\n{chr(10).join(doc_summary_lines) or '（暂无文件）'}\n\n"
         f"【当前知识模块分批】\n{chr(10).join(module_lines) or '（暂无模块）'}\n\n"
+        f"【学习薄弱点画像（自适应出题参考）】\n{weakness_text}\n\n"
         f"【相关资料切片（Top-K 检索）】\n{retrieved_text or '（无）'}\n\n"
         f"【近期对话记录】\n{chr(10).join(history_lines) or '（无）'}\n\n"
         f"【当前用户输入】\n{user_message}"

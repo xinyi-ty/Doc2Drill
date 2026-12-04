@@ -7,6 +7,7 @@ import type {
   DocumentRole,
   KnowledgeModule,
   LocalExportResponse,
+  QuizReviewSummary,
   QuizSetDetail,
   QuizSetSummary,
   ReferenceProfile,
@@ -14,6 +15,7 @@ import type {
   SettingsResponse,
   SubmitAnswerResponse,
   UsageSummary,
+  WeaknessProfile,
 } from '@/lib/types/api'
 
 export const settingsApi = {
@@ -107,6 +109,8 @@ export const quizSetsApi = {
         { params: { scope } }
       )
     ).data,
+  reviewLogs: async (quizSetId: string) =>
+    (await apiClient.get<QuizReviewSummary>(`/quiz-sets/${quizSetId}/review-logs`)).data,
 }
 
 export const reviewApi = {
@@ -124,6 +128,12 @@ export const reviewApi = {
       await apiClient.get<ReviewResponse>(
         `/conversations/${conversationId}/review`,
         { params: filters }
+      )
+    ).data,
+  weaknessProfile: async (conversationId: string) =>
+    (
+      await apiClient.get<WeaknessProfile>(
+        `/conversations/${conversationId}/weakness-profile`
       )
     ).data,
 }

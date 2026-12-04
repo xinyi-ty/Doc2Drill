@@ -21,12 +21,14 @@ from doc2drill.agents.planner import (
     PlannedModule,
     QuizDispatchPlan,
 )
+from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
 
 
 @pytest.fixture()
-async def client(tmp_path: Path):
+async def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Provide an isolated SQLite DB and AsyncClient for each test."""
+    monkeypatch.setattr(get_project_config().quiz_generation, "enable_reviewer", False)
     db_file = tmp_path / "test_doc2drill.db"
     set_db_path(db_file)
     await init_db()

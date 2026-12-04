@@ -2,6 +2,7 @@
 
 import {
   AlertCircle,
+  BookOpen,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   Maximize2,
   Minimize2,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   X,
   XCircle,
@@ -19,6 +21,7 @@ import { useEffect, useState } from 'react'
 import {
   useExplainQuestion,
   useExportLocal,
+  useQuizReviewLogs,
   useQuizSet,
   useResumeQuizSet,
   useRetryGrade,
@@ -53,6 +56,8 @@ export function DrillPanel() {
   const [currentIndex, setCurrentIndex] = useState(0)
   const [drafts, setDrafts] = useState<Record<string, string | string[]>>({})
   const [exportMenuOpen, setExportMenuOpen] = useState(false)
+  const [reviewLogsOpen, setReviewLogsOpen] = useState(false)
+  const { data: reviewLogsData } = useQuizReviewLogs(activeQuizSetId, reviewLogsOpen)
 
   useEffect(() => {
     setCurrentIndex(0)
@@ -136,6 +141,17 @@ export function DrillPanel() {
         </div>
 
         <div className="relative flex items-center gap-1">
+          {data?.quiz_set && data.quiz_set.review_rejected_count > 0 && (
+            <button
+              type="button"
+              onClick={() => setReviewLogsOpen((v) => !v)}
+              title="查看质检打回与重写日志"
+              className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              质检拦截 {data.quiz_set.review_rejected_count}
+            </button>
+          )}
           {data?.quiz_set && (
             <div className="relative">
               <button
@@ -210,6 +226,38 @@ export function DrillPanel() {
       </header>
 
       {/* Body */}
+      {reviewLogsOpen && reviewLogsData && (
+        <div className="max-h-48 overflow-y-auto border-b border-slate-200 bg-teal-50/40 px-4 py-2.5 text-xs">
+          <div className="mb-1.5 flex items-center justify-between font-medium text-teal-900">
+            <span>
+              出题质检日志（打回 {reviewLogsData.rejected_count} 次 · 丢弃{' '}
+              {reviewLogsData.discarded_count} 题）
+            </span>
+            <button
+              type="button"
+              onClick={() => setReviewLogsOpen(false)}
+              className="text-slate-500 hover:text-slate-800"
+            >
+              收起
+            </button>
+          </div>
+          <div className="space-y-1">
+            {reviewLogsData.logs
+              .filter((l) => !l.passed)
+              .map((l) => (
+                <div
+                  key={l.id}
+                  className="rounded border border-amber-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-700"
+                >
+                  <span className="font-medium text-amber-700">
+                    [R{l.revision_round} · {l.action_taken}]
+                  </span>{' '}
+                  {l.question_stem.slice(0, 48)}... — 原因：{l.rejection_reason}
+                </div>
+              ))}
+          </div>
+        </div>
+      )}
       {isLoading || (data?.quiz_set.status === 'generating' && questions.length === 0) ? (
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-slate-500">
           <Loader2 className="mb-3 h-6 w-6 animate-spin text-teal-600" />
@@ -450,6 +498,25 @@ export function DrillPanel() {
                       <div className="rounded-lg bg-rose-50/70 px-3 py-2 text-xs text-rose-800">
                         <span className="font-medium">遗漏要点：</span>
                         {currentQuestion.attempt.missed_points.join('；')}
+                      </div>
+                    )}
+                    {currentQuestion.attempt.used_tool_lookup && (
+                      <div className="rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-900">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <BookOpen className="h-3.5 w-3.5" />
+                          Agent 3 已自主回查原始资料核实
+                        </div>
+                        {currentQuestion.attempt.source_citations.length > 0 && (
+                          <ul className="mt-1 space-y-1 text-[11px] text-indigo-800">
+                            {currentQuestion.attempt.source_citations.map((cit, i) => (
+                              <li key={i}>
+                                [{cit.filename}
+                                {cit.heading_path ? ` · ${cit.heading_path}` : ''}] “
+                                {cit.excerpt}”
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                       </div>
                     )}
                     {currentQuestion.attempt.grading_source === 'local_rule' &&

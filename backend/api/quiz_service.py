@@ -9,8 +9,13 @@ from typing import Any
 
 from loguru import logger
 
-from doc2drill.agents.generator import GeneratedQuestion, generate_module_questions
+from doc2drill.agents.generator import (
+    GeneratedQuestion,
+    generate_module_questions,
+    rewrite_rejected_questions,
+)
 from doc2drill.agents.planner import ModuleAllocation, QuizDispatchPlan
+from doc2drill.agents.reviewer import review_batch_questions
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.dedup import find_duplicate_indices
@@ -105,6 +110,7 @@ async def _load_module_context(
     str,
     list[str],
     list[str],
+    list[str],
 ]:
     """Load modules, chunks, reference profile, and existing stems."""
     async with get_connection() as conn:
@@ -145,7 +151,14 @@ async def _load_module_context(
     ref_style = ref_row["style_summary"] if ref_row else ""
     covered_topics: list[str] = json.loads(ref_row["covered_topics"]) if ref_row else []
     sample_stems: list[str] = json.loads(ref_row["sample_stems"]) if ref_row else []
-    return modules_by_id, chunks_by_id, ref_style, covered_topics, existing_stems + sample_stems
+    return (
+        modules_by_id,
+        chunks_by_id,
+        ref_style,
+        covered_topics,
+        sample_stems,
+        existing_stems + sample_stems,
+    )
 
 
 async def _execute_pending_batches(
@@ -161,6 +174,7 @@ async def _execute_pending_batches(
         chunks_by_id,
         ref_style,
         covered_topics,
+        ref_sample_stems,
         stem_pool,
     ) = await _load_module_context(conversation_id)
 
@@ -264,6 +278,95 @@ async def _execute_pending_batches(
                             )
                             await asyncio.sleep(delay)
 
+                review_logs: list[tuple[Any, ...]] = []
+                rejected_delta = 0
+                discarded_delta = 0
+
+                if cfg.enable_reviewer and generated:
+                    candidates = list(generated)
+                    reviewed_passed: list[GeneratedQuestion] = []
+                    for rev_round in range(cfg.max_review_revisions + 1):
+                        verdicts = await review_batch_questions(
+                            module_title=mod_title,
+                            module_text=module_text,
+                            questions=candidates,
+                            reference_stems=ref_sample_stems,
+                            usage_context={
+                                "conversation_id": conversation_id,
+                                "quiz_set_id": quiz_set_id,
+                            },
+                        )
+                        to_rewrite: list[tuple[GeneratedQuestion, str]] = []
+                        rev_now = utc_now_iso()
+                        for q_item, verdict in zip(candidates, verdicts):
+                            if verdict.passed:
+                                reviewed_passed.append(q_item)
+                                review_logs.append(
+                                    (
+                                        str(uuid.uuid4()),
+                                        quiz_set_id,
+                                        batch["id"],
+                                        mod_title,
+                                        rev_round,
+                                        q_item.stem,
+                                        1,
+                                        None,
+                                        "accepted",
+                                        rev_now,
+                                    )
+                                )
+                            else:
+                                rejected_delta += 1
+                                if rev_round < cfg.max_review_revisions:
+                                    to_rewrite.append((q_item, verdict.rejection_reason))
+                                    review_logs.append(
+                                        (
+                                            str(uuid.uuid4()),
+                                            quiz_set_id,
+                                            batch["id"],
+                                            mod_title,
+                                            rev_round,
+                                            q_item.stem,
+                                            0,
+                                            verdict.rejection_reason,
+                                            "rewritten",
+                                            rev_now,
+                                        )
+                                    )
+                                else:
+                                    discarded_delta += 1
+                                    gap_counts[(batch["module_id"], mod_title)][
+                                        q_item.question_type
+                                    ] += 1
+                                    review_logs.append(
+                                        (
+                                            str(uuid.uuid4()),
+                                            quiz_set_id,
+                                            batch["id"],
+                                            mod_title,
+                                            rev_round,
+                                            q_item.stem,
+                                            0,
+                                            verdict.rejection_reason,
+                                            "discarded",
+                                            rev_now,
+                                        )
+                                    )
+                        if not to_rewrite:
+                            break
+                        candidates = await rewrite_rejected_questions(
+                            module_title=mod_title,
+                            module_summary=mod_summary,
+                            module_text=module_text,
+                            rejected_items=to_rewrite,
+                            reference_style=ref_style,
+                            usage_context={
+                                "conversation_id": conversation_id,
+                                "quiz_set_id": quiz_set_id,
+                            },
+                        )
+                    generated = reviewed_passed
+
                 async with dedup_lock:
                     dup_indices = find_duplicate_indices(
                         [q.stem for q in generated],
@@ -334,6 +437,17 @@ async def _execute_pending_batches(
                         )
                         next_order += 1
 
+                    for log_row in review_logs:
+                        await conn.execute(
+                            """
+                            INSERT INTO quiz_review_logs
+                            (id, quiz_set_id, batch_id, module_title, revision_round,
+                             question_stem, passed, rejection_reason, action_taken, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            log_row,
+                        )
+
                     await conn.execute(
                         """
                         UPDATE quiz_batches
@@ -350,10 +464,12 @@ async def _execute_pending_batches(
                         ),
                         total_count = (
                             SELECT COUNT(*) FROM questions WHERE quiz_set_id = ?
-                        )
+                        ),
+                        review_rejected_count = review_rejected_count + ?,
+                        review_discarded_count = review_discarded_count + ?
                         WHERE id = ?
                         """,
-                        (quiz_set_id, quiz_set_id, quiz_set_id),
+                        (quiz_set_id, quiz_set_id, rejected_delta, discarded_delta, quiz_set_id),
                     )
                     await conn.commit()
             except Exception as exc:

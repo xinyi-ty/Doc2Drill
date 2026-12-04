@@ -13,9 +13,12 @@ from api.models import (
     LocalExportResponse,
     QuestionAttemptResponse,
     QuestionDetailResponse,
+    QuizReviewLogResponse,
+    QuizReviewSummaryResponse,
     QuizSetDetailResponse,
     QuizSetSummaryResponse,
     RubricPointResponse,
+    SourceCitationResponse,
     SubmitAnswerRequest,
     SubmitAnswerResponse,
 )
@@ -36,7 +39,8 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
         async with get_connection() as conn:
             qs_cur = await conn.execute(
                 """
-                SELECT id, conversation_id, title, total_count, completed_batches, total_batches, status, error_message, created_at
+                SELECT id, conversation_id, title, total_count, completed_batches, total_batches,
+                       review_rejected_count, review_discarded_count, status, error_message, created_at
                 FROM quiz_sets WHERE id = ?
                 """,
                 (quiz_set_id,),
@@ -51,6 +55,7 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
                        q.stem, q.options, q.correct_answer, q.answer_hint, q.rubric_points, q.sort_order,
                        a.id AS attempt_id, a.user_answer, a.grading_status, a.grading_source,
                        a.verdict, a.score, a.explanation, a.hit_points, a.missed_points,
+                       a.used_tool_lookup, a.source_citations,
                        a.error_message AS attempt_error, a.submitted_at, a.graded_at
                 FROM questions q
                 LEFT JOIN question_attempts a ON a.question_id = q.id
@@ -63,6 +68,11 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
 
         questions: list[QuestionDetailResponse] = []
         for r in rows:
+            citations = (
+                [SourceCitationResponse(**c) for c in json.loads(r["source_citations"])]
+                if r["source_citations"]
+                else []
+            )
             attempt = QuestionAttemptResponse(
                 id=r["attempt_id"] or "",
                 question_id=r["id"],
@@ -78,6 +88,8 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
                 missed_points=json.loads(r["missed_points"])
                 if r["missed_points"]
                 else [],
+                used_tool_lookup=bool(r["used_tool_lookup"]),
+                source_citations=citations,
                 error_message=r["attempt_error"],
                 submitted_at=r["submitted_at"],
                 graded_at=r["graded_at"],
@@ -480,3 +492,56 @@ async def export_quiz_set_local(
     except Exception as exc:
         logger.exception(f"Failed to save local export for {quiz_set_id}: {exc}")
         raise HTTPException(status_code=500, detail="保存本地 Markdown 失败")
+
+
+@router.get("/quiz-sets/{quiz_set_id}/review-logs", response_model=QuizReviewSummaryResponse)
+async def get_quiz_review_logs(quiz_set_id: str) -> QuizReviewSummaryResponse:
+    """Fetch Generator-Critic review and revision logs for a quiz set."""
+    try:
+        async with get_connection() as conn:
+            qs_row = await (
+                await conn.execute(
+                    "SELECT id, review_rejected_count, review_discarded_count FROM quiz_sets WHERE id = ?",
+                    (quiz_set_id,),
+                )
+            ).fetchone()
+            if not qs_row:
+                raise NotFoundError("题集不存在")
+
+            cur = await conn.execute(
+                """
+                SELECT id, module_title, revision_round, question_stem, passed,
+                       rejection_reason, action_taken, created_at
+                FROM quiz_review_logs
+                WHERE quiz_set_id = ?
+                ORDER BY created_at ASC, revision_round ASC
+                """,
+                (quiz_set_id,),
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+
+        return QuizReviewSummaryResponse(
+            quiz_set_id=quiz_set_id,
+            rejected_count=int(qs_row["review_rejected_count"] or 0),
+            discarded_count=int(qs_row["review_discarded_count"] or 0),
+            logs=[
+                QuizReviewLogResponse(
+                    id=r["id"],
+                    module_title=r["module_title"],
+                    revision_round=int(r["revision_round"]),
+                    question_stem=r["question_stem"],
+                    passed=bool(r["passed"]),
+                    rejection_reason=r["rejection_reason"],
+                    action_taken=r["action_taken"],
+                    created_at=r["created_at"],
+                )
+                for r in rows
+            ],
+        )
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to fetch review logs for {quiz_set_id}: {exc}")
+        raise HTTPException(status_code=500, detail="获取质检日志失败")

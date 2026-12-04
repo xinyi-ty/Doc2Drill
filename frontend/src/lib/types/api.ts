@@ -80,6 +80,8 @@ export interface QuizSetSummary {
   total_count: number
   completed_batches: number
   total_batches: number
+  review_rejected_count: number
+  review_discarded_count: number
   status: 'generating' | 'ready' | 'partial_failed' | 'failed'
   error_message: string | null
   created_at: string
@@ -110,6 +112,12 @@ export interface RubricPoint {
   weight: number
 }
 
+export interface SourceCitation {
+  filename: string
+  heading_path: string
+  excerpt: string
+}
+
 export interface QuestionAttempt {
   id: string
   question_id: string
@@ -121,6 +129,8 @@ export interface QuestionAttempt {
   explanation: string | null
   hit_points: string[]
   missed_points: string[]
+  used_tool_lookup: boolean
+  source_citations: SourceCitation[]
   error_message: string | null
   submitted_at: string | null
   graded_at: string | null
@@ -210,4 +220,40 @@ export interface LocalExportResponse {
   file_path: string
   filename: string
   question_count: number
+}
+
+export interface QuizReviewLog {
+  id: string
+  module_title: string
+  revision_round: number
+  question_stem: string
+  passed: boolean
+  rejection_reason: string | null
+  action_taken: string
+  created_at: string
+}
+
+export interface QuizReviewSummary {
+  quiz_set_id: string
+  rejected_count: number
+  discarded_count: number
+  logs: QuizReviewLog[]
+}
+
+export interface WeaknessModule {
+  module_id: string | null
+  module_title: string
+  answered_count: number
+  correct_count: number
+  accuracy: number
+  avg_score: number
+  mastery_level: 'untested' | 'weak' | 'moderate' | 'mastered'
+  recommended_weight: number
+  top_missed_points: string[]
+}
+
+export interface WeaknessProfile {
+  conversation_id: string
+  total_answered: number
+  modules: WeaknessModule[]
 }

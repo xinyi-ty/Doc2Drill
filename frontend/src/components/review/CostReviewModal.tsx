@@ -1,10 +1,12 @@
 'use client'
 
-import { BarChart3, BookX, ExternalLink, Loader2, X } from 'lucide-react'
+import { BarChart3, BookX, ExternalLink, Loader2, Sparkles, X } from 'lucide-react'
 import { useState } from 'react'
 import {
   useConversationReview,
   useConversationUsage,
+  useSendChatMessage,
+  useWeaknessProfile,
 } from '@/lib/hooks/use-workspace'
 import { useWorkspaceStore } from '@/lib/stores/workspace-store'
 
@@ -42,6 +44,10 @@ export function CostReviewModal({
   const { data: usageData, isLoading: loadingUsage } = useConversationUsage(
     open ? conversationId : null
   )
+  const { data: weaknessData } = useWeaknessProfile(
+    open ? conversationId : null
+  )
+  const sendChat = useSendChatMessage(conversationId)
 
   if (!open || !conversationId) return null
 
@@ -95,6 +101,55 @@ export function CostReviewModal({
               </div>
             ) : (
               <div className="space-y-5">
+                {/* Weakness Profile & Adaptive Quiz */}
+                {weaknessData && weaknessData.total_answered > 0 && (
+                  <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-teal-900">
+                          个人薄弱点画像与自适应补题
+                        </h3>
+                        <p className="text-[11px] text-teal-700">
+                          Agent 1 将依据下方掌握度与高频遗漏点自动提高薄弱模块出题权重
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={sendChat.isPending}
+                        onClick={() => {
+                          sendChat.mutate(
+                            '请根据我的个人薄弱点画像，针对低正确率模块和高频遗漏考点生成 15 道自适应强化变式题（包含单选、填空和简答）。'
+                          )
+                          onClose()
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        针对薄弱点出 15 题
+                      </button>
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {weaknessData.modules.map((wm) => (
+                        <span
+                          key={wm.module_title}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
+                            wm.mastery_level === 'weak'
+                              ? 'border-rose-200 bg-rose-50 text-rose-700'
+                              : wm.mastery_level === 'mastered'
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                : 'border-slate-200 bg-white text-slate-700'
+                          }`}
+                        >
+                          <span>{wm.module_title}</span>
+                          <span className="opacity-75">
+                            ({wm.answered_count > 0 ? `${Math.round(wm.accuracy * 100)}%` : '未测'} · 权重 {wm.recommended_weight}x)
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Module Stats */}
                 <div>
                   <h3 className="mb-2 text-xs font-semibold text-slate-700">
