@@ -11,6 +11,7 @@ from api.models import (
     ConversationDetailResponse,
     ConversationResponse,
     CreateConversationRequest,
+    DocumentContentResponse,
     DocumentResponse,
     KnowledgeModuleResponse,
     MessageResponse,
@@ -381,6 +382,38 @@ async def upload_document(
     except Exception as exc:
         logger.exception(f"Failed to upload document: {exc}")
         raise HTTPException(status_code=500, detail="上传资料失败")
+
+
+@router.get(
+    "/conversations/{conversation_id}/documents/{doc_id}/content",
+    response_model=DocumentContentResponse,
+)
+async def get_document_content(
+    conversation_id: str, doc_id: str
+) -> DocumentContentResponse:
+    """Return full stored text content for a source document."""
+    try:
+        await _ensure_conversation_exists(conversation_id)
+        async with get_connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, conversation_id, filename, doc_role, char_count, content_text, created_at
+                FROM documents
+                WHERE id = ? AND conversation_id = ?
+                """,
+                (doc_id, conversation_id),
+            )
+            row = await cur.fetchone()
+        if not row:
+            raise NotFoundError("资料文件不存在")
+        return DocumentContentResponse(**dict(row))
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to load document content: {exc}")
+        raise HTTPException(status_code=500, detail="获取资料内容失败")
 
 
 @router.delete("/conversations/{conversation_id}/documents/{doc_id}")

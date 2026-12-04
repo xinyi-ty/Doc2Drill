@@ -9,13 +9,9 @@ import {
   Clock,
   Download,
   Loader2,
-  Maximize2,
-  Minimize2,
   RefreshCw,
   ShieldCheck,
   Sparkles,
-  X,
-  XCircle,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
@@ -37,34 +33,26 @@ const QUESTION_TYPE_LABELS: Record<QuestionDetail['question_type'], string> = {
   short_answer: '简答题',
 }
 
-export function DrillPanel() {
-  const {
-    activeConversationId,
-    activeQuizSetId,
-    isDrillFullscreen,
-    toggleDrillFullscreen,
-    closeDrillPanel,
-  } = useWorkspaceStore()
+export function DrillPanel({ quizSetId }: { quizSetId: string }) {
+  const { activeConversationId } = useWorkspaceStore()
 
-  const { data, isLoading } = useQuizSet(activeQuizSetId)
-  const submitAnswer = useSubmitAnswer(activeQuizSetId)
-  const retryGrade = useRetryGrade(activeQuizSetId)
+  const { data, isLoading } = useQuizSet(quizSetId)
+  const submitAnswer = useSubmitAnswer(quizSetId)
+  const retryGrade = useRetryGrade(quizSetId)
   const resumeQuiz = useResumeQuizSet(activeConversationId)
-  const explainQuestion = useExplainQuestion(activeQuizSetId)
-  const exportLocal = useExportLocal(activeQuizSetId)
+  const explainQuestion = useExplainQuestion(quizSetId)
+  const exportLocal = useExportLocal(quizSetId)
 
   const [currentIndex, setCurrentIndex] = useState(0)
   const [drafts, setDrafts] = useState<Record<string, string | string[]>>({})
   const [exportMenuOpen, setExportMenuOpen] = useState(false)
   const [reviewLogsOpen, setReviewLogsOpen] = useState(false)
-  const { data: reviewLogsData } = useQuizReviewLogs(activeQuizSetId, reviewLogsOpen)
+  const { data: reviewLogsData } = useQuizReviewLogs(quizSetId, reviewLogsOpen)
 
   useEffect(() => {
     setCurrentIndex(0)
     setDrafts({})
-  }, [activeQuizSetId])
-
-  if (!activeQuizSetId) return null
+  }, [quizSetId])
 
   const questions = data?.questions ?? []
   const currentQuestion = questions[currentIndex]
@@ -112,24 +100,20 @@ export function DrillPanel() {
       if (verdict === 'partial') {
         return <Clock className="h-3.5 w-3.5 text-amber-600" />
       }
-      return <XCircle className="h-3.5 w-3.5 text-rose-600" />
+      return <AlertCircle className="h-3.5 w-3.5 text-rose-600" />
     }
     return null
   }
 
   return (
-    <aside
-      className={`flex h-full flex-col border-l border-slate-200 bg-slate-50 ${
-        isDrillFullscreen ? 'flex-1' : 'w-[48%] min-w-[420px] shrink-0'
-      }`}
-    >
-      {/* Top Toolbar */}
-      <header className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3">
+    <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-elevated)]">
+      {/* 刷题次级工具条 */}
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2">
         <div className="min-w-0">
-          <h2 className="truncate text-sm font-semibold text-slate-900">
+          <div className="truncate text-xs font-medium text-[var(--text-primary)]">
             {data?.quiz_set.title ?? '加载题集中...'}
-          </h2>
-          <p className="text-xs text-slate-500">
+          </div>
+          <p className="text-[11px] text-[var(--text-muted)]">
             {data?.quiz_set.status === 'ready' || data?.quiz_set.status === 'partial_failed'
               ? `第 ${Math.min(currentIndex + 1, questions.length)} / ${questions.length} 题`
               : data?.quiz_set.status === 'failed'
@@ -140,15 +124,15 @@ export function DrillPanel() {
           </p>
         </div>
 
-        <div className="relative flex items-center gap-1">
+        <div className="relative flex items-center gap-1.5">
           {data?.quiz_set && data.quiz_set.review_rejected_count > 0 && (
             <button
               type="button"
               onClick={() => setReviewLogsOpen((v) => !v)}
               title="查看质检打回与重写日志"
-              className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
             >
-              <ShieldCheck className="h-3.5 w-3.5" />
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
               质检拦截 {data.quiz_set.review_rejected_count}
             </button>
           )}
@@ -157,24 +141,24 @@ export function DrillPanel() {
               <button
                 type="button"
                 onClick={() => setExportMenuOpen((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <Download className="h-3.5 w-3.5" />
                 导出 MD
               </button>
               {exportMenuOpen && (
-                <div className="absolute right-0 z-20 mt-1 w-44 rounded-lg border border-slate-200 bg-white py-1 text-xs shadow-lg">
+                <div className="absolute right-0 z-20 mt-1 w-44 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 text-xs shadow-lg">
                   <a
                     href={`/api/quiz-sets/${data.quiz_set.id}/export?scope=all`}
                     onClick={() => setExportMenuOpen(false)}
-                    className="block px-3 py-1.5 text-slate-700 hover:bg-slate-50"
+                    className="block px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     下载全部题目 (.md)
                   </a>
                   <a
                     href={`/api/quiz-sets/${data.quiz_set.id}/export?scope=wrong`}
                     onClick={() => setExportMenuOpen(false)}
-                    className="block px-3 py-1.5 text-slate-700 hover:bg-slate-50"
+                    className="block px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     下载错题集 (.md)
                   </a>
@@ -184,7 +168,7 @@ export function DrillPanel() {
                       setExportMenuOpen(false)
                       exportLocal.mutate('all')
                     }}
-                    className="block w-full px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                    className="block w-full px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     保存全部至本地目录
                   </button>
@@ -194,7 +178,7 @@ export function DrillPanel() {
                       setExportMenuOpen(false)
                       exportLocal.mutate('wrong')
                     }}
-                    className="block w-full px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                    className="block w-full px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     保存错题至本地目录
                   </button>
@@ -202,33 +186,13 @@ export function DrillPanel() {
               )}
             </div>
           )}
-          <button
-            type="button"
-            onClick={toggleDrillFullscreen}
-            title={isDrillFullscreen ? '恢复分栏' : '占满整个聊天区域'}
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-          >
-            {isDrillFullscreen ? (
-              <Minimize2 className="h-4 w-4" />
-            ) : (
-              <Maximize2 className="h-4 w-4" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={closeDrillPanel}
-            title="收起做题面板"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-          >
-            <X className="h-4 w-4" />
-          </button>
         </div>
-      </header>
+      </div>
 
       {/* Body */}
       {reviewLogsOpen && reviewLogsData && (
-        <div className="max-h-48 overflow-y-auto border-b border-slate-200 bg-teal-50/40 px-4 py-2.5 text-xs">
-          <div className="mb-1.5 flex items-center justify-between font-medium text-teal-900">
+        <div className="max-h-48 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs">
+          <div className="mb-1.5 flex items-center justify-between font-medium text-[var(--text-primary)]">
             <span>
               出题质检日志（打回 {reviewLogsData.rejected_count} 次 · 丢弃{' '}
               {reviewLogsData.discarded_count} 题）
@@ -236,7 +200,7 @@ export function DrillPanel() {
             <button
               type="button"
               onClick={() => setReviewLogsOpen(false)}
-              className="text-slate-500 hover:text-slate-800"
+              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               收起
             </button>
@@ -247,9 +211,9 @@ export function DrillPanel() {
               .map((l) => (
                 <div
                   key={l.id}
-                  className="rounded border border-amber-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-700"
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)]"
                 >
-                  <span className="font-medium text-amber-700">
+                  <span className="font-medium text-[var(--status-warn)]">
                     [R{l.revision_round} · {l.action_taken}]
                   </span>{' '}
                   {l.question_stem.slice(0, 48)}... — 原因：{l.rejection_reason}
@@ -259,8 +223,8 @@ export function DrillPanel() {
         </div>
       )}
       {isLoading || (data?.quiz_set.status === 'generating' && questions.length === 0) ? (
-        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-slate-500">
-          <Loader2 className="mb-3 h-6 w-6 animate-spin text-teal-600" />
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-[var(--text-secondary)]">
+          <Loader2 className="mb-3 h-6 w-6 animate-spin text-[var(--text-primary)]" />
           <p>
             Agent 2 正在分批并发出题
             {data?.quiz_set.total_batches
@@ -304,7 +268,7 @@ export function DrillPanel() {
             </div>
           )}
           {/* Question Navigator Pills */}
-          <div className="flex flex-wrap gap-1.5 border-b border-slate-200 bg-white px-4 py-2.5">
+          <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2.5">
             {questions.map((q, idx) => {
               const isCurrent = idx === currentIndex
               return (
@@ -314,8 +278,8 @@ export function DrillPanel() {
                   onClick={() => setCurrentIndex(idx)}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition ${
                     isCurrent
-                      ? 'border-teal-600 bg-teal-50 text-teal-800'
-                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   <span>{idx + 1}</span>
@@ -327,17 +291,17 @@ export function DrillPanel() {
 
           {/* Active Question Card */}
           <div className="flex-1 space-y-4 overflow-y-auto p-5">
-            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-xs">
               <div className="mb-3 flex items-center justify-between">
-                <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
+                <span className="rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
                   {QUESTION_TYPE_LABELS[currentQuestion.question_type]}
                 </span>
-                <span className="text-xs text-slate-400">
+                <span className="text-xs text-[var(--text-muted)]">
                   模块：{currentQuestion.module_title}
                 </span>
               </div>
 
-              <p className="whitespace-pre-wrap text-sm leading-relaxed font-medium text-slate-900">
+              <p className="whitespace-pre-wrap text-sm leading-relaxed font-medium text-[var(--text-primary)]">
                 {currentQuestion.stem}
               </p>
 
@@ -352,8 +316,8 @@ export function DrillPanel() {
                         key={opt}
                         className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm transition ${
                           selected
-                            ? 'border-teal-600 bg-teal-50/70 text-teal-950'
-                            : 'border-slate-200 hover:bg-slate-50'
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                         }`}
                       >
                         <input
@@ -361,7 +325,7 @@ export function DrillPanel() {
                           name={`q-${currentQuestion.id}`}
                           checked={selected}
                           onChange={() => updateDraft(currentQuestion.id, letter)}
-                          className="mt-0.5 accent-teal-600"
+                          className="mt-0.5 accent-[var(--accent-primary)]"
                         />
                         <span>{opt}</span>
                       </label>
@@ -379,8 +343,8 @@ export function DrillPanel() {
                         key={opt}
                         className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm transition ${
                           checked
-                            ? 'border-teal-600 bg-teal-50/70 text-teal-950'
-                            : 'border-slate-200 hover:bg-slate-50'
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                         }`}
                       >
                         <input
@@ -392,7 +356,7 @@ export function DrillPanel() {
                               : [...selectedList, letter].sort()
                             updateDraft(currentQuestion.id, next)
                           }}
-                          className="mt-0.5 accent-teal-600"
+                          className="mt-0.5 accent-[var(--accent-primary)]"
                         />
                         <span>{opt}</span>
                       </label>
@@ -405,7 +369,7 @@ export function DrillPanel() {
                     value={String(getDraftValue(currentQuestion))}
                     onChange={(e) => updateDraft(currentQuestion.id, e.target.value)}
                     placeholder="请输入填空答案..."
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                 )}
 
@@ -415,7 +379,7 @@ export function DrillPanel() {
                     value={String(getDraftValue(currentQuestion))}
                     onChange={(e) => updateDraft(currentQuestion.id, e.target.value)}
                     placeholder="请输入你的解答要点..."
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                 )}
               </div>
@@ -423,7 +387,7 @@ export function DrillPanel() {
 
             {/* Async Grading Result Card */}
             {currentQuestion.attempt.grading_status !== 'unanswered' && (
-              <div className="rounded-xl border border-slate-200 bg-white p-4 text-sm">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-sm text-[var(--text-primary)]">
                 {(currentQuestion.attempt.grading_status === 'queued' ||
                   currentQuestion.attempt.grading_status === 'grading') && (
                   <div className="space-y-1.5">
@@ -469,10 +433,10 @@ export function DrillPanel() {
                       <span
                         className={`font-semibold ${
                           currentQuestion.attempt.verdict === 'correct'
-                            ? 'text-emerald-700'
+                            ? 'text-[var(--status-correct)]'
                             : currentQuestion.attempt.verdict === 'partial'
-                              ? 'text-amber-700'
-                              : 'text-rose-700'
+                              ? 'text-[var(--status-warn)]'
+                              : 'text-[var(--status-error)]'
                         }`}
                       >
                         {currentQuestion.attempt.verdict === 'correct'
@@ -481,33 +445,33 @@ export function DrillPanel() {
                             ? '部分正确'
                             : '回答错误'}
                       </span>
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                      <span className="tabular-nums rounded-full bg-[var(--bg-elevated)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
                         得分：{currentQuestion.attempt.score ?? 0} 分
                       </span>
                     </div>
-                    <p className="text-slate-700">
+                    <p className="text-[var(--text-primary)]">
                       {currentQuestion.attempt.explanation}
                     </p>
                     {currentQuestion.attempt.hit_points.length > 0 && (
-                      <div className="rounded-lg bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800">
+                      <div className="rounded-lg bg-[var(--status-correct-soft)] px-3 py-2 text-xs text-[var(--status-correct)]">
                         <span className="font-medium">已命中要点：</span>
                         {currentQuestion.attempt.hit_points.join('；')}
                       </div>
                     )}
                     {currentQuestion.attempt.missed_points.length > 0 && (
-                      <div className="rounded-lg bg-rose-50/70 px-3 py-2 text-xs text-rose-800">
+                      <div className="rounded-lg bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]">
                         <span className="font-medium">遗漏要点：</span>
                         {currentQuestion.attempt.missed_points.join('；')}
                       </div>
                     )}
                     {currentQuestion.attempt.used_tool_lookup && (
-                      <div className="rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-900">
+                      <div className="rounded-lg border border-[var(--accent-ref)]/30 bg-[var(--accent-ref-soft)] px-3 py-2 text-xs text-[var(--accent-ref)]">
                         <div className="flex items-center gap-1.5 font-medium">
                           <BookOpen className="h-3.5 w-3.5" />
                           Agent 3 已自主回查原始资料核实
                         </div>
                         {currentQuestion.attempt.source_citations.length > 0 && (
-                          <ul className="mt-1 space-y-1 text-[11px] text-indigo-800">
+                          <ul className="mt-1 space-y-1 text-[11px] opacity-90">
                             {currentQuestion.attempt.source_citations.map((cit, i) => (
                               <li key={i}>
                                 [{cit.filename}
@@ -526,14 +490,14 @@ export function DrillPanel() {
                             type="button"
                             onClick={() => explainQuestion.mutate(currentQuestion.id)}
                             disabled={explainQuestion.isPending}
-                            className="inline-flex items-center gap-1 rounded-md border border-teal-300 px-2.5 py-1 text-xs font-medium text-teal-700 hover:bg-teal-50"
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 px-2.5 py-1 text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)]"
                           >
                             <Sparkles className="h-3 w-3" />
                             生成详细解析
                           </button>
                         </div>
                       )}
-                    <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    <div className="rounded-lg bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-secondary)]">
                       参考答案：
                       {Array.isArray(currentQuestion.correct_answer)
                         ? currentQuestion.correct_answer.join('、')
@@ -546,13 +510,13 @@ export function DrillPanel() {
           </div>
 
           {/* Bottom Controls */}
-          <footer className="flex items-center justify-between border-t border-slate-200 bg-white px-4 py-3">
+          <footer className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={currentIndex === 0}
                 onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
                 上一题
@@ -563,7 +527,7 @@ export function DrillPanel() {
                 onClick={() =>
                   setCurrentIndex((i) => Math.min(questions.length - 1, i + 1))
                 }
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 下一题
                 <ChevronRight className="h-3.5 w-3.5" />
@@ -573,13 +537,13 @@ export function DrillPanel() {
             <button
               type="button"
               onClick={handleSubmitAndNext}
-              className="rounded-lg bg-teal-600 px-4 py-2 text-xs font-medium text-white hover:bg-teal-700"
+              className="rounded-lg bg-[var(--accent-primary)] px-4 py-2 text-xs font-medium text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)]"
             >
               {currentIndex < questions.length - 1 ? '提交并下一题' : '提交作答'}
             </button>
           </footer>
         </div>
       )}
-    </aside>
+    </div>
   )
 }

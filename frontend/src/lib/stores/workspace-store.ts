@@ -1,42 +1,155 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
+export type ThemeMode = 'light' | 'dark'
+
+export type RightTab =
+  | { id: 'materials'; type: 'materials'; title: string }
+  | { id: string; type: 'document'; docId: string; title: string }
+  | { id: string; type: 'quiz'; quizSetId: string; title: string }
+
+export const MIN_RIGHT_WIDTH = 34
+export const MAX_RIGHT_WIDTH = 64
+
 interface WorkspaceState {
   activeConversationId: string | null
-  activeQuizSetId: string | null
-  isDrillFullscreen: boolean
-  isModulesExpanded: boolean
+  isDraftNewConversation: boolean
+  rightTabs: RightTab[]
+  activeRightTabId: string | null
+  isRightFullscreen: boolean
+  isSidebarCollapsed: boolean
+  rightPanelWidth: number
+  theme: ThemeMode
+  startNewConversation: () => void
   setActiveConversationId: (id: string | null) => void
-  openQuizSet: (quizSetId: string) => void
-  closeDrillPanel: () => void
-  toggleDrillFullscreen: () => void
-  toggleModulesExpanded: () => void
+  openMaterialsTab: () => void
+  openDocumentTab: (docId: string, title: string) => void
+  openQuizSet: (quizSetId: string, title?: string) => void
+  setActiveRightTab: (tabId: string) => void
+  closeRightTab: (tabId: string) => void
+  closeRightPanel: () => void
+  toggleRightFullscreen: () => void
+  setRightFullscreen: (fullscreen: boolean) => void
+  toggleSidebarCollapsed: () => void
+  setRightPanelWidth: (width: number) => void
+  toggleTheme: () => void
+}
+
+function upsertRightTab(tabs: RightTab[], nextTab: RightTab): RightTab[] {
+  const existingIdx = tabs.findIndex((t) => t.id === nextTab.id)
+  if (existingIdx === -1) return [...tabs, nextTab]
+  if (tabs[existingIdx].title === nextTab.title) return tabs
+  return tabs.map((t, i) => (i === existingIdx ? nextTab : t))
 }
 
 export const useWorkspaceStore = create<WorkspaceState>()(
   persist(
     (set) => ({
       activeConversationId: null,
-      activeQuizSetId: null,
-      isDrillFullscreen: false,
-      isModulesExpanded: true,
+      isDraftNewConversation: false,
+      rightTabs: [],
+      activeRightTabId: null,
+      isRightFullscreen: false,
+      isSidebarCollapsed: false,
+      rightPanelWidth: 46,
+      theme: 'light',
+      startNewConversation: () =>
+        set({
+          activeConversationId: null,
+          isDraftNewConversation: true,
+          rightTabs: [],
+          activeRightTabId: null,
+          isRightFullscreen: false,
+        }),
       setActiveConversationId: (id) =>
         set({
           activeConversationId: id,
-          activeQuizSetId: null,
-          isDrillFullscreen: false,
+          isDraftNewConversation: id === null,
+          rightTabs: [],
+          activeRightTabId: null,
+          isRightFullscreen: false,
         }),
-      openQuizSet: (quizSetId) =>
-        set({ activeQuizSetId: quizSetId }),
-      closeDrillPanel: () =>
-        set({ activeQuizSetId: null, isDrillFullscreen: false }),
-      toggleDrillFullscreen: () =>
-        set((state) => ({ isDrillFullscreen: !state.isDrillFullscreen })),
-      toggleModulesExpanded: () =>
-        set((state) => ({ isModulesExpanded: !state.isModulesExpanded })),
+      openMaterialsTab: () =>
+        set((state) => {
+          const tab: RightTab = {
+            id: 'materials',
+            type: 'materials',
+            title: '资料与模块',
+          }
+          return {
+            rightTabs: upsertRightTab(state.rightTabs, tab),
+            activeRightTabId: tab.id,
+          }
+        }),
+      openDocumentTab: (docId, title) =>
+        set((state) => {
+          const tab: RightTab = {
+            id: `doc:${docId}`,
+            type: 'document',
+            docId,
+            title,
+          }
+          return {
+            rightTabs: upsertRightTab(state.rightTabs, tab),
+            activeRightTabId: tab.id,
+          }
+        }),
+      openQuizSet: (quizSetId, title = '练习题集') =>
+        set((state) => {
+          const tab: RightTab = {
+            id: `quiz:${quizSetId}`,
+            type: 'quiz',
+            quizSetId,
+            title,
+          }
+          return {
+            rightTabs: upsertRightTab(state.rightTabs, tab),
+            activeRightTabId: tab.id,
+          }
+        }),
+      setActiveRightTab: (tabId) => set({ activeRightTabId: tabId }),
+      closeRightTab: (tabId) =>
+        set((state) => {
+          const nextTabs = state.rightTabs.filter((t) => t.id !== tabId)
+          if (nextTabs.length === 0) {
+            return {
+              rightTabs: [],
+              activeRightTabId: null,
+              isRightFullscreen: false,
+            }
+          }
+          const nextActive =
+            state.activeRightTabId === tabId
+              ? nextTabs[nextTabs.length - 1].id
+              : state.activeRightTabId
+          return {
+            rightTabs: nextTabs,
+            activeRightTabId: nextActive,
+          }
+        }),
+      closeRightPanel: () =>
+        set({
+          rightTabs: [],
+          activeRightTabId: null,
+          isRightFullscreen: false,
+        }),
+      toggleRightFullscreen: () =>
+        set((state) => ({ isRightFullscreen: !state.isRightFullscreen })),
+      setRightFullscreen: (fullscreen) => set({ isRightFullscreen: fullscreen }),
+      toggleSidebarCollapsed: () =>
+        set((state) => ({ isSidebarCollapsed: !state.isSidebarCollapsed })),
+      setRightPanelWidth: (width) =>
+        set({
+          rightPanelWidth: Math.min(
+            MAX_RIGHT_WIDTH,
+            Math.max(MIN_RIGHT_WIDTH, Math.round(width * 10) / 10)
+          ),
+        }),
+      toggleTheme: () =>
+        set((state) => ({ theme: state.theme === 'light' ? 'dark' : 'light' })),
     }),
     {
-      name: 'doc2drill-workspace-storage',
+      name: 'doc2drill-workspace-storage-v2',
     }
   )
 )

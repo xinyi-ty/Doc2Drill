@@ -117,9 +117,10 @@ export function CostReviewModal({
                         type="button"
                         disabled={sendChat.isPending}
                         onClick={() => {
-                          sendChat.mutate(
-                            '请根据我的个人薄弱点画像，针对低正确率模块和高频遗漏考点生成 15 道自适应强化变式题（包含单选、填空和简答）。'
-                          )
+                          sendChat.mutate({
+                            message:
+                              '请根据我的个人薄弱点画像，针对低正确率模块和高频遗漏考点生成 15 道自适应强化变式题（包含单选、填空和简答）。',
+                          })
                           onClose()
                         }}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"

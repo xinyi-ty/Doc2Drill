@@ -46,6 +46,10 @@ export interface DocumentItem {
   created_at: string
 }
 
+export interface DocumentContentItem extends DocumentItem {
+  content_text: string
+}
+
 export interface KnowledgeModule {
   id: string
   conversation_id: string

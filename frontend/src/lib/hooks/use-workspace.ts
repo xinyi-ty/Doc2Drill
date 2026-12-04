@@ -41,6 +41,18 @@ export function useConversationDetail(conversationId: string | null) {
   })
 }
 
+export function useDocumentContent(
+  conversationId: string | null,
+  docId: string | null,
+  enabled = true
+) {
+  return useQuery({
+    queryKey: QUERY_KEYS.documentContent(conversationId ?? '', docId ?? ''),
+    queryFn: () => conversationsApi.documentContent(conversationId!, docId!),
+    enabled: Boolean(conversationId && docId && enabled),
+  })
+}
+
 export function useCreateConversation() {
   const queryClient = useQueryClient()
   return useMutation({
@@ -88,14 +100,24 @@ export function useDeleteConversation() {
 export function useUploadDocuments(conversationId: string | null) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ files, docRole }: { files: File[]; docRole: DocumentRole }) => {
-      if (!conversationId) throw new Error('请先选择或新建对话')
-      return conversationsApi.uploadFiles(conversationId, files, docRole)
+    mutationFn: ({
+      files,
+      docRole,
+      targetConversationId,
+    }: {
+      files: File[]
+      docRole: DocumentRole
+      targetConversationId?: string
+    }) => {
+      const id = targetConversationId ?? conversationId
+      if (!id) throw new Error('请先选择或新建对话')
+      return conversationsApi.uploadFiles(id, files, docRole)
     },
-    onSuccess: (_, { docRole }) => {
-      if (conversationId) {
+    onSuccess: (_, { docRole, targetConversationId }) => {
+      const id = targetConversationId ?? conversationId
+      if (id) {
         queryClient.invalidateQueries({
-          queryKey: QUERY_KEYS.conversationDetail(conversationId),
+          queryKey: QUERY_KEYS.conversationDetail(id),
         })
         queryClient.invalidateQueries({ queryKey: QUERY_KEYS.conversations })
       }
@@ -156,14 +178,22 @@ export function useReplanModules(conversationId: string | null) {
 export function useSendChatMessage(conversationId: string | null) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (message: string) => {
-      if (!conversationId) throw new Error('请先选择或新建对话')
-      return chatApi.send(conversationId, message)
+    mutationFn: ({
+      message,
+      targetConversationId,
+    }: {
+      message: string
+      targetConversationId?: string
+    }) => {
+      const id = targetConversationId ?? conversationId
+      if (!id) throw new Error('请先选择或新建对话')
+      return chatApi.send(id, message)
     },
-    onSuccess: () => {
-      if (conversationId) {
+    onSuccess: (_, { targetConversationId }) => {
+      const id = targetConversationId ?? conversationId
+      if (id) {
         queryClient.invalidateQueries({
-          queryKey: QUERY_KEYS.conversationDetail(conversationId),
+          queryKey: QUERY_KEYS.conversationDetail(id),
         })
         queryClient.invalidateQueries({ queryKey: QUERY_KEYS.conversations })
       }

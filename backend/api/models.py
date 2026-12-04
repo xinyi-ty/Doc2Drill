@@ -52,6 +52,12 @@ class DocumentResponse(BaseModel):
     created_at: str
 
 
+class DocumentContentResponse(DocumentResponse):
+    """Source document metadata with full extracted text content."""
+
+    content_text: str
+
+
 class KnowledgeModuleResponse(BaseModel):
     """Knowledge module planned by Agent 1."""
 

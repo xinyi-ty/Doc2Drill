@@ -10,8 +10,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="zh-CN">
-      <body className="h-screen overflow-hidden antialiased">
+    <html lang="zh-CN" data-theme="light" suppressHydrationWarning>
+      <body className="h-screen overflow-hidden antialiased selection:bg-[var(--accent-primary-soft)]">
         <Providers>{children}</Providers>
       </body>
     </html>

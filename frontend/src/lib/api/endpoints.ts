@@ -3,6 +3,7 @@ import type {
   ChatMessageResponse,
   Conversation,
   ConversationDetail,
+  DocumentContentItem,
   DocumentItem,
   DocumentRole,
   KnowledgeModule,
@@ -33,6 +34,12 @@ export const conversationsApi = {
   },
   detail: async (id: string) =>
     (await apiClient.get<ConversationDetail>(`/conversations/${id}/detail`)).data,
+  documentContent: async (conversationId: string, docId: string) =>
+    (
+      await apiClient.get<DocumentContentItem>(
+        `/conversations/${conversationId}/documents/${docId}/content`
+      )
+    ).data,
   uploadFiles: async (id: string, files: File[], docRole: DocumentRole) => {
     const form = new FormData()
     files.forEach((f) => form.append('files', f))
