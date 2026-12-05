@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { QuizFlowLogo } from '@/components/common/QuizFlowLogo'
 import {
   useConversations,
   useDeleteConversation,
@@ -100,11 +101,14 @@ export function ConversationSidebar({ onOpenSettings }: ConversationSidebarProps
         }`}
       >
         <div className="flex h-full w-60 flex-col">
-          {/* 顶部：左放产品名，右侧并排搜索图标 + 收起图标 */}
+          {/* 顶部：左放透明图标 + QuizFlow，右侧并排搜索图标 + 收起图标 */}
           <div className="flex items-center justify-between px-3 pt-3 pb-1.5">
-            <span className="px-1.5 text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-              DOC2Drill
-            </span>
+            <div className="flex items-center gap-2 px-1">
+              <QuizFlowLogo className="h-[22px] w-[22px] shrink-0" />
+              <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                QuizFlow
+              </span>
+            </div>
             <div className="flex items-center gap-0.5">
               <button
                 type="button"

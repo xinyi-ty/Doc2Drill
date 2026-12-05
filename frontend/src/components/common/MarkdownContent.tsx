@@ -10,6 +10,7 @@ import remarkMath from 'remark-math'
 interface MarkdownContentProps {
   content: string
   className?: string
+  compact?: boolean
 }
 
 function extractNodeText(node: ReactNode): string {
@@ -63,9 +64,15 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   )
 }
 
-export function MarkdownContent({ content, className = '' }: MarkdownContentProps) {
+export function MarkdownContent({
+  content,
+  className = '',
+  compact = false,
+}: MarkdownContentProps) {
   return (
-    <div className={`md-body ${className}`}>
+    <div
+      className={`md-body ${compact ? 'md-body-compact' : ''} ${className}`.trim()}
+    >
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[rehypeKatex]}

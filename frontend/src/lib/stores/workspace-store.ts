@@ -11,6 +11,11 @@ export type RightTab =
 export const MIN_RIGHT_WIDTH = 34
 export const MAX_RIGHT_WIDTH = 64
 
+export interface PendingJumpTarget {
+  quizSetId: string
+  questionId: string
+}
+
 interface WorkspaceState {
   activeConversationId: string | null
   isDraftNewConversation: boolean
@@ -20,11 +25,13 @@ interface WorkspaceState {
   isSidebarCollapsed: boolean
   rightPanelWidth: number
   theme: ThemeMode
+  pendingJumpTarget: PendingJumpTarget | null
   startNewConversation: () => void
   setActiveConversationId: (id: string | null) => void
   openMaterialsTab: () => void
   openDocumentTab: (docId: string, title: string) => void
-  openQuizSet: (quizSetId: string, title?: string) => void
+  openQuizSet: (quizSetId: string, title?: string, targetQuestionId?: string) => void
+  clearPendingJumpTarget: () => void
   setActiveRightTab: (tabId: string) => void
   closeRightTab: (tabId: string) => void
   closeRightPanel: () => void
@@ -53,6 +60,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       isSidebarCollapsed: false,
       rightPanelWidth: 46,
       theme: 'light',
+      pendingJumpTarget: null,
       startNewConversation: () =>
         set({
           activeConversationId: null,
@@ -60,6 +68,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           rightTabs: [],
           activeRightTabId: null,
           isRightFullscreen: false,
+          pendingJumpTarget: null,
         }),
       setActiveConversationId: (id) =>
         set({
@@ -68,6 +77,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           rightTabs: [],
           activeRightTabId: null,
           isRightFullscreen: false,
+          pendingJumpTarget: null,
         }),
       openMaterialsTab: () =>
         set((state) => {
@@ -94,7 +104,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             activeRightTabId: tab.id,
           }
         }),
-      openQuizSet: (quizSetId, title = '练习题集') =>
+      openQuizSet: (quizSetId, title = '练习题集', targetQuestionId) =>
         set((state) => {
           const tab: RightTab = {
             id: `quiz:${quizSetId}`,
@@ -105,8 +115,12 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return {
             rightTabs: upsertRightTab(state.rightTabs, tab),
             activeRightTabId: tab.id,
+            pendingJumpTarget: targetQuestionId
+              ? { quizSetId, questionId: targetQuestionId }
+              : state.pendingJumpTarget,
           }
         }),
+      clearPendingJumpTarget: () => set({ pendingJumpTarget: null }),
       setActiveRightTab: (tabId) => set({ activeRightTabId: tabId }),
       closeRightTab: (tabId) =>
         set((state) => {
@@ -150,6 +164,11 @@ export const useWorkspaceStore = create<WorkspaceState>()(
     }),
     {
       name: 'doc2drill-workspace-storage-v2',
+      partialize: (state) => {
+        const { pendingJumpTarget, ...persisted } = state
+        void pendingJumpTarget
+        return persisted
+      },
     }
   )
 )

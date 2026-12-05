@@ -2,8 +2,8 @@
 
 import {
   ArrowUp,
-  BarChart3,
   BookMarked,
+  BookX,
   Check,
   Copy,
   FileUp,
@@ -12,15 +12,17 @@ import {
   PanelRight,
   Plus,
   RefreshCw,
-  Sparkles,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { MarkdownContent } from '@/components/common/MarkdownContent'
+import { QuizSetBadgeIcon } from '@/components/common/QuizSetBadgeIcon'
 import { CostReviewModal } from '@/components/review/CostReviewModal'
+import { UsageStatsModal } from '@/components/review/UsageStatsModal'
 import {
   useConversationDetail,
+  useConversationUsage,
   useCreateConversation,
   useResumeQuizSet,
   useSendChatMessage,
@@ -71,8 +73,64 @@ function CopyMessageButton({ content }: { content: string }) {
   )
 }
 
+function CacheRingButton({
+  cacheHitRate,
+  estimatedCost,
+  onClick,
+}: {
+  cacheHitRate: number
+  estimatedCost: number
+  onClick: () => void
+}) {
+  const pct = Math.min(100, Math.max(0, Math.round(cacheHitRate * 1000) / 10))
+  const r = 7
+  const circumference = 2 * Math.PI * r
+  const offset = circumference * (1 - pct / 100)
+
+  return (
+    <div className="group/cache relative flex items-center">
+      <button
+        type="button"
+        onClick={onClick}
+        aria-label={`成本与缓存统计（实时缓存命中率 ${pct.toFixed(1)}%）`}
+        className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      >
+        <svg viewBox="0 0 20 20" className="h-4 w-4 -rotate-90" aria-hidden="true">
+          <circle
+            cx="10"
+            cy="10"
+            r={r}
+            fill="none"
+            stroke="var(--border-strong)"
+            strokeWidth="2.2"
+          />
+          <circle
+            cx="10"
+            cy="10"
+            r={r}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={offset}
+          />
+        </svg>
+      </button>
+
+      {/* Hover 实时缓存命中率提示 */}
+      <div className="pointer-events-none absolute right-0 bottom-full z-20 mb-2 w-max rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] whitespace-nowrap text-[var(--text-primary)] opacity-0 shadow-md transition-opacity group-hover/cache:opacity-100">
+        <span className="text-[var(--text-secondary)]">缓存命中率 </span>
+        <span className="tabular-nums font-semibold">{pct.toFixed(1)}%</span>
+        <span className="text-[var(--text-muted)]"> · 费用 {estimatedCost.toFixed(4)}</span>
+      </div>
+    </div>
+  )
+}
+
 export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   const { data: detail, isLoading } = useConversationDetail(conversationId)
+  const { data: usageData } = useConversationUsage(conversationId)
   const createConv = useCreateConversation()
   const uploadDocs = useUploadDocuments(conversationId)
   const sendMessage = useSendChatMessage(conversationId)
@@ -90,6 +148,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
 
   const [input, setInput] = useState('')
   const [reviewOpen, setReviewOpen] = useState(false)
+  const [usageOpen, setUsageOpen] = useState(false)
   const [isCreatingPending, setIsCreatingPending] = useState(false)
   const [isDragOver, setIsDragOver] = useState(false)
   const [pendingDropFiles, setPendingDropFiles] = useState<File[] | null>(null)
@@ -108,7 +167,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     const el = textareaRef.current
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`
   }, [input, conversationId])
 
   useEffect(() => {
@@ -221,7 +280,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     uploadDocs.isPending || sendMessage.isPending || isCreatingPending
 
   const composerCard = (
-    <div className="mx-auto w-full max-w-[68ch] rounded-[28px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 pt-3.5 pb-2.5 shadow-[0_2px_16px_rgba(0,0,0,0.045)]">
+    <div className="mx-auto w-full max-w-3xl rounded-[24px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 pt-2.5 pb-2 shadow-[0_2px_16px_rgba(0,0,0,0.045)]">
       <input
         ref={studyFileInputRef}
         type="file"
@@ -251,10 +310,10 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           }
         }}
         placeholder="提问资料内容，或让 Agent 出题..."
-        className="max-h-[160px] min-h-[36px] w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+        className="max-h-[140px] min-h-[26px] w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
       />
 
-      <div className="mt-2 flex items-center justify-between gap-2">
+      <div className="mt-1.5 flex items-center justify-between gap-2">
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -262,7 +321,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             disabled={uploadDocs.isPending || isCreatingPending}
             title="上传学习资料（支持 PDF / DOCX / PPTX / MD / TXT 多选）"
             aria-label="上传学习资料"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             <Plus className="h-4 w-4" />
           </button>
@@ -272,26 +331,35 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             disabled={uploadDocs.isPending || isCreatingPending}
             title="上传参考题库（历史真题/课后题，用于对齐出题风格并查重避雷）"
             aria-label="上传参考题库"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-ref)] disabled:opacity-40"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-ref)] disabled:opacity-40"
           >
             <BookMarked className="h-4 w-4" />
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={handleSend}
-          disabled={!hasTyped || isBusy}
-          aria-label="发送消息"
-          title="发送 (Enter)"
-          className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
-            hasTyped && !isBusy
-              ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)]'
-              : 'bg-[var(--bg-active)] text-[var(--text-muted)]'
-          }`}
-        >
-          <ArrowUp className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1.5">
+          {conversationId && (
+            <CacheRingButton
+              cacheHitRate={usageData?.cache_hit_rate ?? 0}
+              estimatedCost={usageData?.estimated_cost ?? 0}
+              onClick={() => setUsageOpen(true)}
+            />
+          )}
+          <button
+            type="button"
+            onClick={handleSend}
+            disabled={!hasTyped || isBusy}
+            aria-label="发送消息"
+            title="发送 (Enter)"
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+              hasTyped && !isBusy
+                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)]'
+                : 'bg-[var(--bg-active)] text-[var(--text-muted)]'
+            }`}
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   )
@@ -321,7 +389,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         </div>
       )}
 
-      {/* Codex 风格无分割线微虚化顶部栏（纯图标入口） */}
+      {/* Codex 风格无分割线微虚化顶部栏（错题本纯图标 + 资料与模块纯图标） */}
       <header className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-12 items-center justify-between gap-3 bg-gradient-to-b from-[var(--bg-canvas)] via-[var(--bg-canvas)]/90 to-transparent px-4 backdrop-blur-[4px]">
         <div className="pointer-events-auto flex min-w-0 items-center gap-2">
           {isSidebarCollapsed && (
@@ -359,11 +427,11 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             <button
               type="button"
               onClick={() => setReviewOpen(true)}
-              title="成本与复盘"
-              aria-label="成本与复盘"
+              title="错题本与正确率"
+              aria-label="错题本与正确率"
               className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <BarChart3 className="h-4 w-4" />
+              <BookX className="h-4 w-4" />
             </button>
             <button
               type="button"
@@ -382,7 +450,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         )}
       </header>
 
-      {/* 无对话草稿态：居中 Codex 启动页 */}
+      {/* 无对话草稿态：居中启动页 */}
       {!conversationId ? (
         <div className="flex flex-1 flex-col items-center justify-center px-4 pb-12">
           <h2 className="mb-7 text-center text-[28px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -392,9 +460,9 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         </div>
       ) : (
         <>
-          {/* 对话流主滚动画布 */}
-          <div className="flex-1 overflow-y-auto px-4 pt-14 pb-4">
-            <div className="mx-auto flex w-full max-w-[68ch] flex-col gap-5">
+          {/* 滚动条直通到底的主画布（底部悬浮输入框不打断滚动轨道） */}
+          <div className="flex-1 overflow-y-auto px-4 pt-14 pb-28">
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
               {isLoading ? (
                 <div className="flex items-center justify-center py-12 text-sm text-[var(--text-secondary)]">
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -454,9 +522,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                               className="flex w-full items-center justify-between gap-3 text-left"
                             >
                               <div className="flex min-w-0 items-center gap-3">
-                                <div className="rounded-xl bg-[var(--accent-primary)] p-2 text-[var(--accent-primary-fg)]">
-                                  <Sparkles className="h-4 w-4" />
-                                </div>
+                                <QuizSetBadgeIcon className="h-9 w-9 shrink-0" />
                                 <div className="min-w-0">
                                   <div className="truncate font-medium text-[var(--text-primary)]">
                                     {quizSet?.title ?? '练习题集'}
@@ -539,10 +605,10 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             </div>
           </div>
 
-          {/* 底部悬浮输入框 */}
-          <footer className="shrink-0 bg-[var(--bg-canvas)] px-4 pt-1 pb-4">
-            {composerCard}
-          </footer>
+          {/* 底部悬浮渐变托底输入框（保证右侧滚动条直达底边） */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/95 to-transparent px-4 pt-5 pb-4">
+            <div className="pointer-events-auto">{composerCard}</div>
+          </div>
         </>
       )}
 
@@ -623,6 +689,12 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         open={reviewOpen}
         conversationId={conversationId}
         onClose={() => setReviewOpen(false)}
+      />
+
+      <UsageStatsModal
+        open={usageOpen}
+        conversationId={conversationId}
+        onClose={() => setUsageOpen(false)}
       />
     </section>
   )

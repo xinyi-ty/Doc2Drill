@@ -5,7 +5,7 @@ import './globals.css'
 import { Providers } from './providers'
 
 export const metadata: Metadata = {
-  title: 'DOC2Drill — 对话式多 Agent 刷题工作台',
+  title: 'QuizFlow — 对话式多 Agent 刷题工作台',
   description: '基于私有资料的多 Agent 批量出题与无阻塞异步刷题系统',
 }
 

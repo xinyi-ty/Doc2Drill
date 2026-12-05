@@ -163,6 +163,14 @@ body {
   padding: 0.35rem 0;
 }
 
+.md-body.md-body-compact {
+  line-height: 1.55;
+}
+
+.md-body.md-body-compact p {
+  margin: 0;
+}
+
 input:focus,
 input:focus-visible,
 textarea:focus,
