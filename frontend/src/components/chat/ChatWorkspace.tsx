@@ -4,16 +4,20 @@ import {
   ArrowUp,
   BarChart3,
   BookMarked,
+  Check,
+  Copy,
+  FileUp,
   Loader2,
   PanelLeftOpen,
   PanelRight,
   Plus,
   RefreshCw,
   Sparkles,
+  X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { toast } from 'sonner'
+import { MarkdownContent } from '@/components/common/MarkdownContent'
 import { CostReviewModal } from '@/components/review/CostReviewModal'
 import {
   useConversationDetail,
@@ -27,6 +31,44 @@ import type { DocumentRole } from '@/lib/types/api'
 
 interface ChatWorkspaceProps {
   conversationId: string | null
+}
+
+const ACCEPTED_EXTENSIONS = new Set(['.txt', '.md', '.pdf', '.docx', '.pptx'])
+
+function isSupportedFile(file: File): boolean {
+  const idx = file.name.lastIndexOf('.')
+  if (idx < 0) return false
+  return ACCEPTED_EXTENSIONS.has(file.name.slice(idx).toLowerCase())
+}
+
+function CopyMessageButton({ content }: { content: string }) {
+  const [copied, setCopied] = useState(false)
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(content)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // Ignore clipboard failure in restricted contexts.
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={handleCopy}
+      title={copied ? '已复制' : '复制回复'}
+      aria-label="复制回复"
+      className="mt-1.5 inline-flex items-center gap-1 rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+    >
+      {copied ? (
+        <Check className="h-3.5 w-3.5" />
+      ) : (
+        <Copy className="h-3.5 w-3.5" />
+      )}
+    </button>
+  )
 }
 
 export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
@@ -49,6 +91,11 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   const [input, setInput] = useState('')
   const [reviewOpen, setReviewOpen] = useState(false)
   const [isCreatingPending, setIsCreatingPending] = useState(false)
+  const [isDragOver, setIsDragOver] = useState(false)
+  const [pendingDropFiles, setPendingDropFiles] = useState<File[] | null>(null)
+
+  const dragCounterRef = useRef(0)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const studyFileInputRef = useRef<HTMLInputElement>(null)
   const refFileInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
@@ -56,6 +103,22 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [detail?.messages.length])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+  }, [input, conversationId])
+
+  useEffect(() => {
+    if (!pendingDropFiles) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingDropFiles(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [pendingDropFiles])
 
   const ensureConversationId = async (fallbackTitle: string): Promise<string> => {
     if (conversationId) return conversationId
@@ -77,16 +140,68 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     sendMessage.mutate({ message: text, targetConversationId: targetId })
   }
 
+  const uploadSelectedFiles = async (selected: File[], docRole: DocumentRole) => {
+    if (selected.length === 0 || uploadDocs.isPending || isCreatingPending) return
+    const firstTitle =
+      selected[0].name.replace(/\.[^.]+$/, '').slice(0, 24) || '新对话'
+    const targetId = await ensureConversationId(firstTitle)
+    uploadDocs.mutate({
+      files: selected,
+      docRole,
+      targetConversationId: targetId,
+    })
+  }
+
   const handleFilesChange = async (
     e: React.ChangeEvent<HTMLInputElement>,
     docRole: DocumentRole
   ) => {
     const selected = Array.from(e.target.files ?? [])
     e.target.value = ''
-    if (selected.length === 0 || uploadDocs.isPending || isCreatingPending) return
-    const firstTitle = selected[0].name.replace(/\.[^.]+$/, '').slice(0, 24) || '新对话'
-    const targetId = await ensureConversationId(firstTitle)
-    uploadDocs.mutate({ files: selected, docRole, targetConversationId: targetId })
+    await uploadSelectedFiles(selected, docRole)
+  }
+
+  const handleDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragCounterRef.current += 1
+    setIsDragOver(true)
+  }
+
+  const handleDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+  }
+
+  const handleDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1)
+    if (dragCounterRef.current === 0) {
+      setIsDragOver(false)
+    }
+  }
+
+  const handleDrop = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragCounterRef.current = 0
+    setIsDragOver(false)
+
+    const dropped = Array.from(e.dataTransfer.files ?? []).filter(isSupportedFile)
+    if (dropped.length === 0) {
+      toast.error('仅支持 .pdf / .docx / .pptx / .md / .txt 格式文件')
+      return
+    }
+    setPendingDropFiles(dropped)
+  }
+
+  const handleConfirmDrop = async (docRole: DocumentRole) => {
+    if (!pendingDropFiles) return
+    const files = pendingDropFiles
+    setPendingDropFiles(null)
+    await uploadSelectedFiles(files, docRole)
   }
 
   const handleToggleMaterials = () => {
@@ -125,7 +240,8 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
       />
 
       <textarea
-        rows={conversationId ? 2 : 1}
+        ref={textareaRef}
+        rows={1}
         value={input}
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={(e) => {
@@ -135,7 +251,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           }
         }}
         placeholder="提问资料内容，或让 Agent 出题..."
-        className="max-h-40 min-h-[36px] w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+        className="max-h-[160px] min-h-[36px] w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
       />
 
       <div className="mt-2 flex items-center justify-between gap-2">
@@ -181,7 +297,30 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   )
 
   return (
-    <section className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <section
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+    >
+      {/* 拖拽文件遮罩层 */}
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-3xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)]/85 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-2 text-center">
+            <div className="rounded-2xl bg-[var(--bg-elevated)] p-3 text-[var(--text-primary)]">
+              <FileUp className="h-6 w-6" />
+            </div>
+            <p className="text-sm font-medium text-[var(--text-primary)]">
+              松手添加文件
+            </p>
+            <p className="text-xs text-[var(--text-muted)]">
+              支持 .pdf / .docx / .pptx / .md / .txt
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Codex 风格无分割线微虚化顶部栏（纯图标入口） */}
       <header className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-12 items-center justify-between gap-3 bg-gradient-to-b from-[var(--bg-canvas)] via-[var(--bg-canvas)]/90 to-transparent px-4 backdrop-blur-[4px]">
         <div className="pointer-events-auto flex min-w-0 items-center gap-2">
@@ -243,7 +382,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         )}
       </header>
 
-      {/* 无对话草稿态：居中 Codex 启动页（图 8） */}
+      {/* 无对话草稿态：居中 Codex 启动页 */}
       {!conversationId ? (
         <div className="flex flex-1 flex-col items-center justify-center px-4 pb-12">
           <h2 className="mb-7 text-center text-[28px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -253,7 +392,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         </div>
       ) : (
         <>
-          {/* 对话流主滚动画布（顶部留出 header 虚化过渡空间） */}
+          {/* 对话流主滚动画布 */}
           <div className="flex-1 overflow-y-auto px-4 pt-14 pb-4">
             <div className="mx-auto flex w-full max-w-[68ch] flex-col gap-5">
               {isLoading ? (
@@ -267,7 +406,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                     我们要干什么？
                   </p>
                   <p className="mt-1.5 text-xs text-[var(--text-muted)]">
-                    点击左下角图标上传学习资料或参考题库，或直接提问与出题
+                    拖入文件或点击左下角图标上传资料，也可以直接提问与出题
                   </p>
                 </div>
               ) : (
@@ -277,6 +416,15 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                     ? quizSetMap.get(msg.quiz_set_id)
                     : undefined
                   const quizTabId = msg.quiz_set_id ? `quiz:${msg.quiz_set_id}` : null
+                  const batchPct =
+                    quizSet && quizSet.total_batches > 0
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            (quizSet.completed_batches / quizSet.total_batches) * 100
+                          )
+                        )
+                      : 0
 
                   return (
                     <div
@@ -290,11 +438,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                             : 'w-full text-[var(--text-primary)]'
                         }`}
                       >
-                        <div className="prose prose-sm max-w-none text-inherit dark:prose-invert">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                            {msg.content}
-                          </ReactMarkdown>
-                        </div>
+                        <MarkdownContent content={msg.content} />
 
                         {msg.message_type === 'quiz_card' && msg.quiz_set_id && (
                           <div
@@ -344,6 +488,16 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                               </span>
                             </button>
 
+                            {quizSet?.status === 'generating' &&
+                              quizSet.total_batches > 0 && (
+                                <div className="mt-3 h-0.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                                  <div
+                                    style={{ width: `${batchPct}%` }}
+                                    className="h-full rounded-full bg-[var(--accent-primary)] transition-[width]"
+                                  />
+                                </div>
+                              )}
+
                             {(quizSet?.status === 'partial_failed' ||
                               quizSet?.status === 'failed') && (
                               <div className="mt-2.5 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--text-secondary)]">
@@ -363,6 +517,8 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                             )}
                           </div>
                         )}
+
+                        {!isUser && <CopyMessageButton content={msg.content} />}
                       </div>
                     </div>
                   )
@@ -388,6 +544,79 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             {composerCard}
           </footer>
         </>
+      )}
+
+      {/* 拖拽文件角色选择弹窗 */}
+      {pendingDropFiles && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          onClick={() => setPendingDropFiles(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="drop-role-title"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="drop-role-title"
+                  className="text-base font-semibold text-[var(--text-primary)]"
+                >
+                  选择文件用途
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  已捕获 {pendingDropFiles.length} 个文件，请选择上传角色
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingDropFiles(null)}
+                aria-label="关闭"
+                className="rounded-full p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-36 space-y-1.5 overflow-y-auto">
+              {pendingDropFiles.map((file) => (
+                <div
+                  key={`${file.name}-${file.size}`}
+                  className="truncate rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  {file.name}
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDropFiles(null)}
+                className="rounded-full border border-[var(--border-subtle)] px-4 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmDrop('reference_bank')}
+                className="rounded-full border border-[var(--border-strong)] px-4 py-1.5 text-xs font-medium text-[var(--accent-ref)] transition-colors hover:bg-[var(--accent-ref-soft)]"
+              >
+                作为参考题库
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmDrop('study_material')}
+                className="rounded-full bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-[var(--accent-primary-fg)] transition-colors hover:bg-[var(--accent-primary-hover)]"
+              >
+                作为学习资料
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       <CostReviewModal

@@ -2,6 +2,8 @@
 
 import {
   BookMarked,
+  Check,
+  Copy,
   FileText,
   Layers,
   Loader2,
@@ -12,8 +14,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { useState } from 'react'
+import { MarkdownContent } from '@/components/common/MarkdownContent'
 import { DrillPanel } from '@/components/drill/DrillPanel'
 import {
   useConversationDetail,
@@ -230,6 +232,7 @@ function DocumentPreviewTabContent({
     docId,
     isMarkdown
   )
+  const [copied, setCopied] = useState(false)
 
   if (!isMarkdown) {
     return (
@@ -260,22 +263,45 @@ function DocumentPreviewTabContent({
     )
   }
 
+  const handleCopyDoc = async () => {
+    try {
+      await navigator.clipboard.writeText(data.content_text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // Ignore clipboard failure in restricted contexts.
+    }
+  }
+
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-2 text-xs text-[var(--text-muted)]">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-2 text-xs text-[var(--text-muted)]">
         <span className="truncate font-medium text-[var(--text-secondary)]">
           {data.filename}
         </span>
-        <span className="tabular-nums shrink-0">
-          {data.char_count.toLocaleString()} 字
-        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="tabular-nums">
+            {data.char_count.toLocaleString()} 字
+          </span>
+          <button
+            type="button"
+            onClick={handleCopyDoc}
+            title="复制 Markdown 原文"
+            aria-label="复制 Markdown 原文"
+            className="inline-flex items-center gap-1 rounded-md p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {copied ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
       </div>
       <div className="flex-1 overflow-y-auto px-6 py-5">
-        <article className="prose prose-sm mx-auto max-w-[68ch] text-[var(--text-primary)] dark:prose-invert">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-            {data.content_text}
-          </ReactMarkdown>
-        </article>
+        <div className="mx-auto max-w-[68ch]">
+          <MarkdownContent content={data.content_text} />
+        </div>
       </div>
     </div>
   )
