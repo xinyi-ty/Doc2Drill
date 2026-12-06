@@ -69,6 +69,9 @@ class LLMRuntimeConfig(BaseModel):
     qa_temperature: float = 0.3
     structured_temperature: float = 0.2
     grading_temperature: float = 0.1
+    compact_trigger_history_tokens: int = 8000
+    compact_keep_recent_tokens: int = 2500
+    compact_max_total_tokens: int = 48000
 
 
 class GradingWorkerConfig(BaseModel):

@@ -92,6 +92,16 @@ export interface QuizSetSummary {
   created_at: string
 }
 
+export interface ContextUsage {
+  used_tokens: number
+  max_tokens: number
+  usage_ratio: number
+  uncompacted_messages: number
+  has_summary: boolean
+  context_summary: string
+  compacted_this_turn: boolean
+}
+
 export interface ConversationDetail {
   conversation: Conversation
   documents: DocumentItem[]
@@ -100,6 +110,7 @@ export interface ConversationDetail {
   reference_profile: ReferenceProfile | null
   messages: MessageItem[]
   quiz_sets: QuizSetSummary[]
+  context_usage?: ContextUsage | null
 }
 
 export interface ChatMessageResponse {
@@ -110,6 +121,7 @@ export interface ChatMessageResponse {
   planning_status: PlanningStatus
   reference_profile: ReferenceProfile | null
   quiz_set: QuizSetSummary | null
+  context_usage?: ContextUsage | null
 }
 
 export interface RubricPoint {

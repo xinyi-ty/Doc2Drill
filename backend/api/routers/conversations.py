@@ -10,6 +10,7 @@ from loguru import logger
 
 from api.models import (
     BatchDeleteDocumentsRequest,
+    ContextUsageResponse,
     ConversationDetailResponse,
     ConversationResponse,
     CreateConversationRequest,
@@ -22,6 +23,7 @@ from api.models import (
     UpdateConversationRequest,
 )
 from api.planning_service import spawn_planning
+from doc2drill.agents.planner import get_conversation_context_usage
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, InvalidInputError, NotFoundError
@@ -263,6 +265,10 @@ async def get_conversation_detail(
             )
             qs_rows = await qs_cur.fetchall()
 
+        context_usage = ContextUsageResponse(
+            **(await get_conversation_context_usage(conversation_id))
+        )
+
         return ConversationDetailResponse(
             conversation=ConversationResponse(**conv),
             documents=docs,
@@ -277,6 +283,7 @@ async def get_conversation_detail(
                 for r in msg_rows
             ],
             quiz_sets=[QuizSetSummaryResponse(**dict(r)) for r in qs_rows],
+            context_usage=context_usage,
         )
     except HTTPException:
         raise

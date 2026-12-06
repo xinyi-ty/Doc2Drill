@@ -30,7 +30,7 @@ import {
   useUploadDocuments,
 } from '@/lib/hooks/use-workspace'
 import { useWorkspaceStore } from '@/lib/stores/workspace-store'
-import type { DocumentRole } from '@/lib/types/api'
+import type { ContextUsage, DocumentRole } from '@/lib/types/api'
 
 interface ChatWorkspaceProps {
   conversationId: string | null
@@ -88,6 +88,72 @@ function CopyMessageButton({ content }: { content: string }) {
         <Copy className="h-3.5 w-3.5" />
       )}
     </button>
+  )
+}
+
+function ContextRingIndicator({
+  contextUsage,
+}: {
+  contextUsage?: ContextUsage | null
+}) {
+  const usedTokens = contextUsage?.used_tokens ?? 0
+  const maxTokens = contextUsage?.max_tokens ?? 8000
+  const ratio = contextUsage?.usage_ratio ?? 0
+  const pct = Math.min(100, Math.max(0, Math.round(ratio * 100)))
+  const r = 6.5
+  const circumference = 2 * Math.PI * r
+  const offset = circumference * (1 - pct / 100)
+  const isHigh = pct >= 80
+
+  return (
+    <div className="group/ctx relative flex items-center">
+      <div
+        aria-label={`对话上下文占用 ${pct}%（${usedTokens} / ${maxTokens} tokens）`}
+        className={`inline-flex h-7 cursor-default items-center gap-1 rounded-full px-1.5 text-[11px] font-medium tabular-nums transition-colors select-none hover:bg-[var(--bg-hover)] ${
+          isHigh
+            ? 'text-amber-600 dark:text-amber-400'
+            : 'text-[var(--text-secondary)]'
+        }`}
+      >
+        <svg viewBox="0 0 18 18" className="h-3.5 w-3.5 -rotate-90" aria-hidden="true">
+          <circle
+            cx="9"
+            cy="9"
+            r={r}
+            fill="none"
+            stroke="var(--border-strong)"
+            strokeWidth="2"
+          />
+          <circle
+            cx="9"
+            cy="9"
+            r={r}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={offset}
+          />
+        </svg>
+        <span>{pct}%</span>
+      </div>
+
+      <div className="pointer-events-none absolute bottom-full left-0 z-20 mb-2 w-64 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-primary)] opacity-0 shadow-md transition-opacity group-hover/ctx:opacity-100">
+        <div className="flex items-center justify-between font-medium">
+          <span>对话上下文水位</span>
+          <span className="tabular-nums">{pct}%</span>
+        </div>
+        <div className="mt-0.5 text-[var(--text-secondary)] tabular-nums">
+          约 {usedTokens.toLocaleString()} / {maxTokens.toLocaleString()} tokens（{contextUsage?.uncompacted_messages ?? 0} 条未压缩消息）
+        </div>
+        <div className="mt-1 border-t border-[var(--border-subtle)] pt-1 text-[var(--text-muted)]">
+          {contextUsage?.has_summary
+            ? '已生成早期对话压缩摘要，达 100% 自动续压'
+            : '未达 100% 时仅追加不改前缀以保持缓存命中'}
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -468,6 +534,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           >
             <ImagePlus className="h-4 w-4" />
           </button>
+          <ContextRingIndicator contextUsage={detail?.context_usage} />
         </div>
 
         <div className="flex items-center gap-1.5">

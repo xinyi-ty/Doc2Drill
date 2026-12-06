@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 
 from api.main import app
 from api.planning_service import _planning_tasks
+from api.quiz_service import _background_tasks
 from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.grader import GradingOutput
 from doc2drill.agents.planner import (
@@ -195,8 +196,9 @@ async def test_chat_quiz_generation_and_async_grading(
         )
         assert chat_res.status_code == 200
         quiz_set_id = chat_res.json()["quiz_set"]["id"]
-        # Let background task finish.
-        await asyncio.sleep(0.05)
+        # Wait for the spawned quiz generation background task deterministically.
+        if _background_tasks:
+            await asyncio.gather(*list(_background_tasks))
 
     qs_res = await client.get(f"/api/quiz-sets/{quiz_set_id}")
     assert qs_res.status_code == 200

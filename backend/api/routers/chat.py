@@ -14,6 +14,7 @@ from PIL import Image
 from api.models import (
     ChatMessageRequest,
     ChatMessageResponse,
+    ContextUsageResponse,
     DocumentResponse,
     KnowledgeModuleResponse,
     MessageResponse,
@@ -22,7 +23,10 @@ from api.models import (
 )
 from api.planning_service import spawn_planning
 from api.quiz_service import create_batches_for_plan, spawn_quiz_generation
-from doc2drill.agents.planner import route_chat_message
+from doc2drill.agents.planner import (
+    get_conversation_context_usage,
+    route_chat_message,
+)
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, InvalidInputError, NotFoundError
 
@@ -72,7 +76,7 @@ async def send_chat_message(
     try:
         async with get_connection() as conn:
             conv_cur = await conn.execute(
-                "SELECT id, title, planning_status FROM conversations WHERE id = ?",
+                "SELECT id, title, planning_status, compacted_upto_msg_id FROM conversations WHERE id = ?",
                 (conversation_id,),
             )
             conv_row = await conv_cur.fetchone()
@@ -81,13 +85,14 @@ async def send_chat_message(
 
             hist_cur = await conn.execute(
                 """
-                SELECT role, content FROM messages
+                SELECT id, role, content FROM messages
                 WHERE conversation_id = ?
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, rowid ASC
                 """,
                 (conversation_id,),
             )
             recent_messages = [dict(r) for r in await hist_cur.fetchall()]
+        prev_compacted_id = str(conv_row["compacted_upto_msg_id"] or "")
 
         decoded_images = _decode_chat_images(payload.images)
         raw_user_text = payload.message.strip()
@@ -261,6 +266,14 @@ async def send_chat_message(
                 conv_status_row["planning_status"] if conv_status_row else "idle"
             )
 
+        context_usage = ContextUsageResponse(
+            **(
+                await get_conversation_context_usage(
+                    conversation_id, prev_compacted_upto_id=prev_compacted_id
+                )
+            )
+        )
+
         if quiz_set_id is not None and decision.quiz_plan is not None:
             spawn_quiz_generation(quiz_set_id, conversation_id, decision.quiz_plan)
 
@@ -289,6 +302,7 @@ async def send_chat_message(
             planning_status=current_planning_status,
             reference_profile=ref_profile,
             quiz_set=quiz_set_summary,
+            context_usage=context_usage,
         )
     except HTTPException:
         raise

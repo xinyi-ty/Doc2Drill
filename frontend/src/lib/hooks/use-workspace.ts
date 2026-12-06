@@ -212,8 +212,11 @@ export function useSendChatMessage(conversationId: string | null) {
       if (!id) throw new Error('请先选择或新建对话')
       return chatApi.send(id, message, images ?? [])
     },
-    onSuccess: (_, { targetConversationId }) => {
+    onSuccess: (data, { targetConversationId }) => {
       const id = targetConversationId ?? conversationId
+      if (data.context_usage?.compacted_this_turn) {
+        toast.info('对话达到上下文阈值，已自动压缩早期历史')
+      }
       if (id) {
         queryClient.invalidateQueries({
           queryKey: QUERY_KEYS.conversationDetail(id),

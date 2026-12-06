@@ -222,6 +222,7 @@ async def call_llm_structured(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     max_retries: int = 2,
+    history_messages: Optional[list[dict[str, Any]]] = None,
     images: Optional[list[tuple[str, bytes]]] = None,
     usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> T:
@@ -241,8 +242,13 @@ async def call_llm_structured(
                 f"输出必须符合以下 JSON Schema：\n{schema_hint}"
             ),
         },
-        {"role": "user", "content": _build_user_content(user_prompt, images)},
     ]
+    for h_msg in history_messages or []:
+        h_role = str(h_msg.get("role") or "").strip()
+        h_content = str(h_msg.get("content") or "")
+        if h_role in ("user", "assistant") and h_content:
+            messages.append({"role": h_role, "content": h_content})
+    messages.append({"role": "user", "content": _build_user_content(user_prompt, images)})
 
     last_error = ""
     try:

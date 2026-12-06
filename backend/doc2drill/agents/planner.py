@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+import re
 import uuid
 from typing import Any, Literal, Optional
 
+from loguru import logger
 from pydantic import BaseModel, Field, model_validator
 
 from doc2drill.config import get_project_config
@@ -13,6 +15,27 @@ from doc2drill.dedup import retrieve_top_chunks
 from doc2drill.llm_client import call_llm_structured
 from doc2drill.vision import enrich_text_with_vision_descriptions
 from doc2drill.weakness import build_weakness_profile, format_weakness_summary
+
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate LLM token count for mixed Chinese/English text without external tokenizers."""
+    if not text:
+        return 0
+    cjk_count = len(CJK_CHAR_RE.findall(text))
+    other_count = len(text) - cjk_count
+    return max(1, int(cjk_count * 1.5 + other_count * 0.35 + 0.5))
+
+
+def _estimate_message_tokens(msg: dict[str, Any]) -> int:
+    return estimate_tokens(str(msg.get("content") or "")) + 6
+
+
+class ContextSummaryOutput(BaseModel):
+    """Structured stage summary generated when QA history exceeds token watermark."""
+
+    summary: str = Field(..., min_length=1, description="不超过 500 字的对话阶段核心摘要")
 
 
 class ChunkSummaryOutput(BaseModel):
@@ -498,14 +521,126 @@ async def extract_reference_profile(conversation_id: str) -> Optional[dict[str, 
     }
 
 
+def _slice_uncompacted_messages(
+    messages: list[dict[str, Any]], compacted_upto_msg_id: Optional[str]
+) -> list[dict[str, Any]]:
+    """Return only messages added after compacted_upto_msg_id."""
+    if not compacted_upto_msg_id:
+        return list(messages)
+    for idx, msg in enumerate(messages):
+        if str(msg.get("id") or "") == compacted_upto_msg_id:
+            return list(messages[idx + 1 :])
+    return list(messages)
+
+
+def _select_compaction_split(
+    uncompacted_msgs: list[dict[str, Any]], keep_recent_tokens: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split uncompacted messages into (older_to_compact, recent_tail) within token budget."""
+    if len(uncompacted_msgs) <= 2:
+        return [], list(uncompacted_msgs)
+
+    kept_tokens = 0
+    keep_count = 0
+    for msg in reversed(uncompacted_msgs):
+        msg_tokens = _estimate_message_tokens(msg)
+        if keep_count >= 2 and kept_tokens + msg_tokens > keep_recent_tokens:
+            break
+        kept_tokens += msg_tokens
+        keep_count += 1
+
+    # Always compact at least 1 older message when split is triggered.
+    if keep_count >= len(uncompacted_msgs):
+        keep_count = max(2, len(uncompacted_msgs) - 1)
+    split_idx = len(uncompacted_msgs) - keep_count
+    return list(uncompacted_msgs[:split_idx]), list(uncompacted_msgs[split_idx:])
+
+
+async def _compact_conversation_history(
+    conversation_id: str,
+    existing_summary: str,
+    to_compact: list[dict[str, Any]],
+) -> str:
+    """Compress older QA turns plus any existing summary into <=500 chars via Agent 1."""
+    lines = [
+        f"{m.get('role', 'user')}: {str(m.get('content') or '')[:1200]}"
+        for m in to_compact
+    ]
+    system_prompt = (
+        "你是对话上下文压缩助手。请将早期摘要与待压缩的历史对话合并提炼为一段不超过 500 字的紧凑摘要。\n"
+        "保留关键事实：用户的学习目标、已澄清的知识点结论、已执行的出题或资料操作、待继续的追问线索。\n"
+        "注意：最新文件清单与知识模块划分会由系统实时注入，不要保留过时的文件状态猜测。"
+    )
+    user_prompt = (
+        f"【已有早期摘要】\n{existing_summary or '（无）'}\n\n"
+        f"【待压缩的历史对话】\n{chr(10).join(lines)}"
+    )
+    res = await call_llm_structured(
+        system_prompt,
+        user_prompt,
+        ContextSummaryOutput,
+        role="agent1",
+        max_tokens=1024,
+        usage_context={"conversation_id": conversation_id},
+    )
+    return res.summary.strip()
+
+
+async def get_conversation_context_usage(
+    conversation_id: str,
+    *,
+    prev_compacted_upto_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Compute current QA uncompacted token usage ratio and compaction state."""
+    async with get_connection() as conn:
+        conv_cur = await conn.execute(
+            "SELECT context_summary, compacted_upto_msg_id FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        conv_row = await conv_cur.fetchone()
+        msg_cur = await conn.execute(
+            """
+            SELECT id, role, content FROM messages
+            WHERE conversation_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (conversation_id,),
+        )
+        all_msgs = [dict(r) for r in await msg_cur.fetchall()]
+
+    summary = str(conv_row["context_summary"] or "").strip() if conv_row else ""
+    upto_id = str(conv_row["compacted_upto_msg_id"]) if (conv_row and conv_row["compacted_upto_msg_id"]) else None
+    uncompacted = _slice_uncompacted_messages(all_msgs, upto_id)
+    used_tokens = sum(_estimate_message_tokens(m) for m in uncompacted)
+    max_tokens = max(1, get_project_config().llm.compact_trigger_history_tokens)
+    usage_ratio = round(min(1.0, used_tokens / max_tokens), 4)
+    return {
+        "used_tokens": used_tokens,
+        "max_tokens": max_tokens,
+        "usage_ratio": usage_ratio,
+        "uncompacted_messages": len(uncompacted),
+        "has_summary": bool(summary),
+        "context_summary": summary,
+        "compacted_this_turn": bool(
+            upto_id and upto_id != (prev_compacted_upto_id or None)
+        ),
+    }
+
+
 async def route_chat_message(
     conversation_id: str,
     user_message: str,
     recent_messages: list[dict[str, Any]],
     uploaded_images: Optional[list[tuple[str, bytes]]] = None,
 ) -> ChatRouteDecision:
-    """Interpret user intent (Q&A with top-K chunk retrieval, delete, or quiz dispatch)."""
+    """Interpret user intent with token-watermark auto-compaction and cache-friendly prefix layout."""
     async with get_connection() as conn:
+        conv_cur = await conn.execute(
+            "SELECT context_summary, compacted_upto_msg_id FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        conv_meta = await conv_cur.fetchone()
+
         doc_cur = await conn.execute(
             "SELECT id, filename, doc_role, char_count FROM documents WHERE conversation_id = ? ORDER BY created_at ASC",
             (conversation_id,),
@@ -529,6 +664,16 @@ async def route_chat_message(
         )
         all_chunks = [dict(row) for row in await chunk_cur.fetchall()]
 
+    context_summary = (
+        str(conv_meta["context_summary"] or "").strip() if conv_meta else ""
+    )
+    compacted_upto_id = (
+        str(conv_meta["compacted_upto_msg_id"])
+        if (conv_meta and conv_meta["compacted_upto_msg_id"])
+        else None
+    )
+    uncompacted_msgs = _slice_uncompacted_messages(recent_messages, compacted_upto_id)
+
     top_chunks = retrieve_top_chunks(user_message, all_chunks, top_k=6)
     retrieved_text = "\n\n---\n\n".join(
         f"### {c['filename']} | {c['heading_path'] or '正文'}\n{c['content_text']}"
@@ -547,32 +692,74 @@ async def route_chat_message(
         f"- 模块 ID: {m['id']} | 标题: {m['title']} | 摘要: {m['summary']}"
         for m in modules
     ]
-    history_lines = [f"{m['role']}: {m['content']}" for m in recent_messages[-8:]]
     weakness_profile = await build_weakness_profile(conversation_id)
     weakness_text = format_weakness_summary(weakness_profile)
-    max_q = get_project_config().quiz_generation.max_questions
+    proj_cfg = get_project_config()
+    max_q = proj_cfg.quiz_generation.max_questions
+    llm_cfg = proj_cfg.llm
 
-    system_prompt = (
-        "你是 DOC2Drill 的主 Agent（Agent 1），兼任资料答疑助手、资料管理员与出题调度器。\n"
-        "根据用户输入与当前资料库状态，判断意图并严格输出 JSON：\n"
-        "1. intent = 'qa'：用户询问知识点、要求总结、上传图片提问或普通交流。请结合当前知识模块、检索到的原文切片（含【关联图片视觉精解】）以及用户上传的图片认真回答；严禁在回复中直接输出内部 `[图片 id=...]` 占位标记。\n"
-        "2. intent = 'delete_document'：用户明确要求删除某份已上传的资料或参考题库文件。在 target_doc_ids 中填入匹配到的资料 ID。\n"
-        "3. intent = 'generate_quiz'：用户要求出题/生成练习题/自适应强化补题。必须满足：\n"
-        "   - 若当前没有学习资料或知识模块，不可强行出题，应改为 intent = 'qa' 并提示先上传学习资料。\n"
-        f"   - 单次总题量支持 1~{max_q} 题（默认 10~50 题，若用户指定了 50~200 题则按用户要求分配）。\n"
-        "   - 支持题型：single_choice（单选）、multiple_choice（多选）、fill_blank（填空）、short_answer（简答）。\n"
-        "   - allocations 中的 module_id 必须严格使用下方提供的真实模块 ID。\n"
-        "   - 若存在学习薄弱点画像且用户要求针对薄弱点出题/自适应巩固，请按建议权重提高低正确率模块的题量占比，并在 focus 中点明高频薄弱考点以生成变式题，同时对已熟练掌握模块降频或提升难度。"
-    )
+    def _build_system_prompt(summary_text: str) -> str:
+        return (
+            "你是 DOC2Drill 的主 Agent（Agent 1），兼任资料答疑助手、资料管理员与出题调度器。\n"
+            "根据用户输入与当前资料库状态，判断意图并严格输出 JSON：\n"
+            "1. intent = 'qa'：用户询问知识点、要求总结、上传图片提问或普通交流。请结合当前知识模块、检索到的原文切片（含【关联图片视觉精解】）以及用户上传的图片认真回答；严禁在回复中直接输出内部 `[图片 id=...]` 占位标记。\n"
+            "2. intent = 'delete_document'：用户明确要求删除某份已上传的资料或参考题库文件。在 target_doc_ids 中填入匹配到的资料 ID。\n"
+            "3. intent = 'generate_quiz'：用户要求出题/生成练习题/自适应强化补题。必须满足：\n"
+            "   - 若当前没有学习资料或知识模块，不可强行出题，应改为 intent = 'qa' 并提示先上传学习资料。\n"
+            f"   - 单次总题量支持 1~{max_q} 题（默认 10~50 题，若用户指定了 50~200 题则按用户要求分配）。\n"
+            "   - 支持题型：single_choice（单选）、multiple_choice（多选）、fill_blank（填空）、short_answer（简答）。\n"
+            "   - allocations 中的 module_id 必须严格使用下方提供的真实模块 ID。\n"
+            "   - 若存在学习薄弱点画像且用户要求针对薄弱点出题/自适应巩固，请按建议权重提高低正确率模块的题量占比，并在 focus 中点明高频薄弱考点以生成变式题，同时对已熟练掌握模块降频或提升难度。\n\n"
+            f"【已上传文件清单】\n{chr(10).join(doc_summary_lines) or '（暂无文件）'}\n\n"
+            f"【当前知识模块分批】\n{chr(10).join(module_lines) or '（暂无模块）'}\n\n"
+            f"【早期对话摘要】\n{summary_text or '（暂无）'}"
+        )
 
     user_prompt = (
-        f"【已上传文件清单】\n{chr(10).join(doc_summary_lines) or '（暂无文件）'}\n\n"
-        f"【当前知识模块分批】\n{chr(10).join(module_lines) or '（暂无模块）'}\n\n"
         f"【学习薄弱点画像（自适应出题参考）】\n{weakness_text}\n\n"
         f"【相关资料切片（Top-K 检索）】\n{retrieved_text or '（无）'}\n\n"
-        f"【近期对话记录】\n{chr(10).join(history_lines) or '（无）'}\n\n"
         f"【当前用户输入】\n{user_message}"
     )
+
+    system_prompt = _build_system_prompt(context_summary)
+    history_tokens = sum(_estimate_message_tokens(m) for m in uncompacted_msgs)
+    total_estimated = (
+        estimate_tokens(system_prompt) + history_tokens + estimate_tokens(user_prompt)
+    )
+
+    if len(uncompacted_msgs) > 2 and (
+        history_tokens >= llm_cfg.compact_trigger_history_tokens
+        or total_estimated >= llm_cfg.compact_max_total_tokens
+    ):
+        to_compact, kept_tail = _select_compaction_split(
+            uncompacted_msgs, llm_cfg.compact_keep_recent_tokens
+        )
+        if to_compact:
+            try:
+                new_summary = await _compact_conversation_history(
+                    conversation_id, context_summary, to_compact
+                )
+                new_upto_id = str(to_compact[-1].get("id") or "")
+                if new_upto_id:
+                    async with get_connection() as conn:
+                        await conn.execute(
+                            "UPDATE conversations SET context_summary = ?, compacted_upto_msg_id = ? WHERE id = ?",
+                            (new_summary, new_upto_id, conversation_id),
+                        )
+                        await conn.commit()
+                    context_summary = new_summary
+                    uncompacted_msgs = kept_tail
+                    system_prompt = _build_system_prompt(context_summary)
+            except Exception as exc:
+                logger.warning(
+                    f"Pre-flight context compaction failed for {conversation_id}, keeping uncompacted window: {exc}"
+                )
+
+    history_messages = [
+        {"role": str(m["role"]), "content": str(m["content"])}
+        for m in uncompacted_msgs
+        if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+    ]
 
     return await call_llm_structured(
         system_prompt,
@@ -580,6 +767,7 @@ async def route_chat_message(
         ChatRouteDecision,
         role="agent1",
         max_tokens=4096,
+        history_messages=history_messages,
         images=uploaded_images,
         usage_context={"conversation_id": conversation_id},
     )

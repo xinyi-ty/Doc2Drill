@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     planning_status TEXT NOT NULL DEFAULT 'idle',
     planning_error TEXT,
     planning_version INTEGER NOT NULL DEFAULT 0,
+    context_summary TEXT NOT NULL DEFAULT '',
+    compacted_upto_msg_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -281,6 +283,10 @@ async def init_db() -> None:
         await _ensure_column(
             conn, "conversations", "planning_version", "INTEGER NOT NULL DEFAULT 0"
         )
+        await _ensure_column(
+            conn, "conversations", "context_summary", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _ensure_column(conn, "conversations", "compacted_upto_msg_id", "TEXT")
         await _ensure_column(
             conn, "documents", "doc_role", "TEXT NOT NULL DEFAULT 'study_material'"
         )

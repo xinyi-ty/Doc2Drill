@@ -114,6 +114,18 @@ class QuizSetSummaryResponse(BaseModel):
     created_at: str
 
 
+class ContextUsageResponse(BaseModel):
+    """Estimated QA context window usage and compaction state for a conversation."""
+
+    used_tokens: int = 0
+    max_tokens: int = 8000
+    usage_ratio: float = 0.0
+    uncompacted_messages: int = 0
+    has_summary: bool = False
+    context_summary: str = ""
+    compacted_this_turn: bool = False
+
+
 class ConversationDetailResponse(BaseModel):
     """Full workspace snapshot for a single conversation."""
 
@@ -124,6 +136,7 @@ class ConversationDetailResponse(BaseModel):
     reference_profile: Optional[ReferenceProfileResponse] = None
     messages: list[MessageResponse]
     quiz_sets: list[QuizSetSummaryResponse]
+    context_usage: Optional[ContextUsageResponse] = None
 
 
 class ChatMessageRequest(BaseModel):
@@ -154,6 +167,7 @@ class ChatMessageResponse(BaseModel):
     planning_status: Literal["idle", "planning", "ready", "failed"] = "idle"
     reference_profile: Optional[ReferenceProfileResponse] = None
     quiz_set: Optional[QuizSetSummaryResponse] = None
+    context_usage: Optional[ContextUsageResponse] = None
 
 
 class RubricPointResponse(BaseModel):
