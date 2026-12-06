@@ -36,6 +36,10 @@ class GeneratedQuestion(BaseModel):
     rubric_points: Optional[list[RubricPoint]] = Field(
         None, description="简答题结构化采分点清单（总权重 100）；其余题型为 null"
     )
+    source_chunk_ids: list[str] = Field(
+        default_factory=list,
+        description="本题依据的资料切片短编号列表（如 ['C1'] 或 ['C1', 'C2']），必须来自原文中的 [C*] 标记",
+    )
 
     @model_validator(mode="after")
     def validate_question_shape(self) -> "GeneratedQuestion":
@@ -61,6 +65,7 @@ async def generate_module_questions(
     reference_style: str = "",
     covered_topics: list[str] | None = None,
     avoid_stems: list[str] | None = None,
+    target_chunk_hints: Optional[list[str]] = None,
     usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> list[GeneratedQuestion]:
     """Generate structured questions with static module context locked in system prefix for Prompt Caching."""
@@ -87,7 +92,8 @@ async def generate_module_questions(
         "3. fill_blank 题干中使用 '______' 表示空缺，correct_answer 填标准答案，rubric_points 填 null。\n"
         "4. short_answer 必须提供 rubric_points（2~4 条核心采分点，weight 之和为 100），answer_hint 简明概括要点。\n"
         "5. 若提供了参考题库风格，请对齐其提问方式与干扰项设计风格，严禁照抄已有原题或与避重题干重复。\n"
-        "6. 若资料包含【关联图片视觉精解】或图片占位符，请结合图解内容出题；严禁在题干或选项中直接输出内部 `[图片 id=...]` 占位标记。\n\n"
+        "6. 若资料包含【关联图片视觉精解】或图片占位符，请结合图解内容出题；严禁在题干或选项中直接输出内部 `[图片 id=...]` 占位标记。\n"
+        "7. 原文每个切片均以 `[C1]`、`[C2]` 等短编号开头，每道题必须在 `source_chunk_ids` 中填入 1~2 个实际依据的切片短编号（如 `['C1']`），严禁编造不存在的编号，且题干中不得出现 `[C1]` 等内部编号。\n\n"
         f"【知识模块】{module_title}\n"
         f"【模块摘要】{module_summary}\n"
         f"{ref_block}\n"
@@ -99,10 +105,19 @@ async def generate_module_questions(
         joined = "\n".join(f"- {s}" for s in avoid_stems[:25])
         avoid_block = f"\n【以下题目已生成或已存在，请勿重复】\n{joined}\n"
 
+    coverage_block = ""
+    if target_chunk_hints:
+        hints_str = "\n".join(f"- {h}" for h in target_chunk_hints)
+        coverage_block = (
+            "\n【本批次优先覆盖切片与考点（请尽量均衡覆盖下列每一项，每道题考查不同知识点）】\n"
+            f"{hints_str}\n"
+        )
+
     user_prompt = (
         f"【本批次题量要求】单选题 {allocation.single_choice} 题，多选题 {allocation.multiple_choice} 题，"
         f"填空题 {allocation.fill_blank} 题，简答题 {allocation.short_answer} 题（共 {allocation.total} 题）。\n"
         f"【侧重与风格】{allocation.focus or style_notes or '均衡覆盖核心概念与理解应用'}\n"
+        f"{coverage_block}"
         f"{avoid_block}"
     )
 
@@ -136,6 +151,7 @@ async def rewrite_rejected_questions(
             "old_stem": q.stem,
             "old_options": q.options,
             "old_correct_answer": q.correct_answer,
+            "old_source_chunk_ids": q.source_chunk_ids,
             "rejection_reason": reason,
         }
         for q, reason in rejected_items
@@ -143,7 +159,8 @@ async def rewrite_rejected_questions(
     system_prompt = (
         "你是 DOC2Drill 的出题专家（Agent 2）。以下题目在质检环节被驳回，"
         "请严格依据给定的模块原文与驳回原因逐题重写，保留每题原定的 question_type，"
-        "确保不超纲、逻辑自洽、且不与参考题库实质撞题。\n\n"
+        "确保不超纲、逻辑自洽、且不与参考题库实质撞题；"
+        "同时必须在 source_chunk_ids 中填入 1~2 个实际依据的切片短编号（如 ['C1']），严禁在题干中泄露内部编号。\n\n"
         f"【知识模块】{module_title}\n"
         f"【模块摘要】{module_summary}\n"
         f"【参考题库风格】{reference_style or '常规'}\n"

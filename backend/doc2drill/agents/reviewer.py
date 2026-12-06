@@ -44,6 +44,7 @@ async def review_batch_questions(
             "options": q.options,
             "correct_answer": q.correct_answer,
             "answer_hint": q.answer_hint,
+            "source_chunk_ids": q.source_chunk_ids,
         }
         for idx, q in enumerate(questions)
     ]
@@ -51,8 +52,8 @@ async def review_batch_questions(
     ref_text = "\n".join(f"- {s}" for s in (reference_stems or [])[:30]) or "（无参考题库）"
     system_prompt = (
         "你是 DOC2Drill 的出题质检专家（Reviewer Agent）。请严格从以下三个维度逐题审查：\n"
-        "1. 是否紧扣给定模块资料原文且未超纲（题干与答案均可在资料中找到依据）。\n"
-        "2. 题干、选项、标准答案与答案线索是否逻辑自洽、无歧义（单选只有唯一最佳答案，多选答案准确）。\n"
+        "1. 是否紧扣给定关联原文切片且未超纲（优先对照每题声明的 source_chunk_ids 对应 [C*] 原文核实依据）。\n"
+        "2. 题干、选项、标准答案与答案线索是否逻辑自洽、无歧义（单选只有唯一最佳答案，多选答案准确），且题干未泄露 `[C1]`、`[图片 id=...]` 等内部标记。\n"
         "3. 是否与参考题库发生实质撞题：若题干设问、考察切入点与参考题库原题几乎一致（含仅做同义词改写）则判为不通过；"
         "但允许对同一知识点换用不同场景、题型或推理角度出的变式题。\n"
         "请为每道题输出对应的 index、passed 与（未通过时的）具体 rejection_reason。"
@@ -60,7 +61,7 @@ async def review_batch_questions(
     user_prompt = (
         f"【知识模块】{module_title}\n"
         f"【参考题库已有原题（防实质撞题）】\n{ref_text}\n\n"
-        f"【模块参考资料原文】\n{module_text[:18000]}\n\n"
+        f"【关联原文切片】\n{module_text[:32000]}\n\n"
         f"【待审查题目列表】\n{json.dumps(items_payload, ensure_ascii=False)}"
     )
 

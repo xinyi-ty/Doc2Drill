@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection
-from doc2drill.dedup import retrieve_top_chunks
+from doc2drill.dedup import extract_relevant_excerpt, retrieve_top_chunks
 from doc2drill.llm_client import call_llm_structured, call_llm_structured_with_tools
 
 WHITESPACE_RE = re.compile(r"\s+")
@@ -148,13 +148,19 @@ SEARCH_CHUNKS_TOOL = {
 }
 
 
-async def _execute_chunk_search(conversation_id: str, args: dict[str, Any]) -> str:
+async def _execute_chunk_search(
+    conversation_id: str,
+    args: dict[str, Any],
+    *,
+    preferred_chunk_ids: Optional[list[str]] = None,
+    preferred_module_id: Optional[str] = None,
+) -> str:
     query = str(args.get("query") or "").strip()
     top_k = max(1, min(6, int(args.get("top_k") or 4)))
     async with get_connection() as conn:
         cur = await conn.execute(
             """
-            SELECT c.heading_path, c.content_text, d.filename
+            SELECT c.id, c.heading_path, c.content_text, d.filename
             FROM document_chunks c
             JOIN documents d ON d.id = c.document_id
             WHERE c.conversation_id = ? AND d.doc_role = 'study_material'
@@ -163,21 +169,82 @@ async def _execute_chunk_search(conversation_id: str, args: dict[str, Any]) -> s
         )
         all_chunks = [dict(r) for r in await cur.fetchall()]
 
+        module_chunk_ids: set[str] = set()
+        if preferred_module_id:
+            mod_cur = await conn.execute(
+                "SELECT source_chunk_ids FROM knowledge_modules WHERE id = ? AND conversation_id = ?",
+                (preferred_module_id, conversation_id),
+            )
+            mod_row = await mod_cur.fetchone()
+            if mod_row and mod_row["source_chunk_ids"]:
+                try:
+                    module_chunk_ids = set(json.loads(mod_row["source_chunk_ids"]))
+                except json.JSONDecodeError:
+                    module_chunk_ids = set()
+
     if not all_chunks:
         return "（当前对话没有可用的原始学习资料切片）"
 
-    top = retrieve_top_chunks(query or "核心概念", all_chunks, top_k=top_k)
-    return json.dumps(
-        [
-            {
-                "filename": c["filename"],
-                "heading_path": c["heading_path"] or "正文",
-                "content_text": c["content_text"][:1500],
-            }
-            for c in top
-        ],
-        ensure_ascii=False,
-    )
+    chunks_by_id = {str(c["id"]): c for c in all_chunks}
+    selected: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+
+    for cid in preferred_chunk_ids or []:
+        c = chunks_by_id.get(str(cid))
+        if c and str(cid) not in used_ids:
+            used_ids.add(str(cid))
+            selected.append(
+                {
+                    "filename": c["filename"],
+                    "heading_path": c["heading_path"] or "正文",
+                    "is_question_source": True,
+                    "content_text": extract_relevant_excerpt(
+                        c["content_text"], query or "", max_chars=3500
+                    ),
+                }
+            )
+        if len(selected) >= top_k:
+            break
+
+    remaining_slots = top_k - len(selected)
+    if remaining_slots > 0:
+        search_query = query or "核心概念"
+        module_pool = [
+            c
+            for c in all_chunks
+            if str(c["id"]) in module_chunk_ids and str(c["id"]) not in used_ids
+        ]
+        if module_pool:
+            for c in retrieve_top_chunks(search_query, module_pool, top_k=remaining_slots):
+                used_ids.add(str(c["id"]))
+                selected.append(
+                    {
+                        "filename": c["filename"],
+                        "heading_path": c["heading_path"] or "正文",
+                        "is_question_source": False,
+                        "content_text": extract_relevant_excerpt(
+                            c["content_text"], search_query, max_chars=1500
+                        ),
+                    }
+                )
+            remaining_slots = top_k - len(selected)
+
+        if remaining_slots > 0:
+            rest_pool = [c for c in all_chunks if str(c["id"]) not in used_ids]
+            for c in retrieve_top_chunks(search_query, rest_pool, top_k=remaining_slots):
+                used_ids.add(str(c["id"]))
+                selected.append(
+                    {
+                        "filename": c["filename"],
+                        "heading_path": c["heading_path"] or "正文",
+                        "is_question_source": False,
+                        "content_text": extract_relevant_excerpt(
+                            c["content_text"], search_query, max_chars=1500
+                        ),
+                    }
+                )
+
+    return json.dumps(selected, ensure_ascii=False)
 
 
 async def grade_attempt(
@@ -188,6 +255,8 @@ async def grade_attempt(
     answer_hint: str,
     user_answer: Any,
     rubric_points: Optional[list[dict[str, Any]]] = None,
+    source_chunk_ids: Optional[list[str]] = None,
+    module_id: Optional[str] = None,
     usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> GradingOutput:
     """Grade a single attempt with optional autonomous source lookup via Tool Use."""
@@ -226,7 +295,12 @@ async def grade_attempt(
             user_prompt,
             GradingOutput,
             tools=[SEARCH_CHUNKS_TOOL],
-            tool_executor=lambda _name, args: _execute_chunk_search(conv_id, args),
+            tool_executor=lambda _name, args: _execute_chunk_search(
+                conv_id,
+                args,
+                preferred_chunk_ids=source_chunk_ids,
+                preferred_module_id=module_id,
+            ),
             role="agent3",
             temperature=0.1,
             max_tokens=1024,

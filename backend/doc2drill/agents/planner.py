@@ -240,6 +240,71 @@ async def summarize_document_chunks(document_id: str, filename: str) -> None:
         await conn.commit()
 
 
+def _normalize_module_chunk_assignments(
+    plan_modules: list[PlannedModule], chunks: list[dict[str, Any]]
+) -> list[tuple[PlannedModule, list[str]]]:
+    """Enforce mutually exclusive, 100%-covering chunk assignments across planned modules."""
+    if not chunks:
+        return [(mod, []) for mod in plan_modules]
+
+    valid_chunk_ids = {str(c["id"]) for c in chunks}
+    chunk_order = {str(c["id"]): idx for idx, c in enumerate(chunks)}
+    chunk_chars = {
+        str(c["id"]): int(c.get("char_count") or len(str(c.get("content_text") or "")))
+        for c in chunks
+    }
+
+    claimed: set[str] = set()
+    assigned_per_mod: list[list[str]] = []
+
+    for mod in plan_modules:
+        unique_ids: list[str] = []
+        for raw_cid in mod.source_chunk_ids:
+            cid = str(raw_cid)
+            if cid in valid_chunk_ids and cid not in claimed:
+                claimed.add(cid)
+                unique_ids.append(cid)
+        assigned_per_mod.append(unique_ids)
+
+    orphans = [str(c["id"]) for c in chunks if str(c["id"]) not in claimed]
+    empty_indices = [i for i, cids in enumerate(assigned_per_mod) if not cids]
+
+    if empty_indices and orphans:
+        for slot_idx, mod_idx in enumerate(empty_indices):
+            start = (slot_idx * len(orphans)) // len(empty_indices)
+            end = ((slot_idx + 1) * len(orphans)) // len(empty_indices)
+            if end > start:
+                slice_ids = orphans[start:end]
+                assigned_per_mod[mod_idx].extend(slice_ids)
+                claimed.update(slice_ids)
+        orphans = [cid for cid in orphans if cid not in claimed]
+
+    non_empty_indices = [i for i, cids in enumerate(assigned_per_mod) if cids]
+    if not non_empty_indices and plan_modules:
+        assigned_per_mod[0] = [str(c["id"]) for c in chunks]
+        orphans = []
+        non_empty_indices = [0]
+
+    for oid in orphans:
+        pos = chunk_order[oid]
+        best_mod_idx = min(
+            non_empty_indices,
+            key=lambda m_idx: (
+                min(abs(chunk_order[cid] - pos) for cid in assigned_per_mod[m_idx]),
+                sum(chunk_chars[cid] for cid in assigned_per_mod[m_idx]),
+            ),
+        )
+        assigned_per_mod[best_mod_idx].append(oid)
+
+    results: list[tuple[PlannedModule, list[str]]] = []
+    all_chunk_ids = [str(c["id"]) for c in chunks]
+    for mod, cids in zip(plan_modules, assigned_per_mod):
+        effective = cids if cids else all_chunk_ids
+        ordered = sorted(effective, key=lambda cid: chunk_order[cid])
+        results.append((mod, ordered))
+    return results
+
+
 async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
     """Stage 2 (Reduce): partition study_material chunks into 2-10 knowledge modules."""
     async with get_connection() as conn:
@@ -276,7 +341,6 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
         chunks = [dict(row) for row in await chunk_cur.fetchall()]
 
     valid_doc_ids = {d["id"] for d in docs}
-    valid_chunk_ids = {c["id"] for c in chunks}
     chunk_to_doc = {c["id"]: c["document_id"] for c in chunks}
 
     chunk_map_lines = []
@@ -290,7 +354,11 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
 
     system_prompt = (
         "你是 DOC2Drill 的主控规划器（Agent 1）。请阅读当前对话下全部学习资料的切片考点地图，"
-        "将相关切片聚类划分为 2~10 个相对独立的知识模块（若只有 1 个切片可划分为 1 个模块）。"
+        "将相关切片聚类划分为 2~10 个相对独立的知识模块（若只有 1 个切片可划分为 1 个模块）。\n"
+        "必须严格遵守以下三条边界约束：\n"
+        "1. 模块边界互斥：每个切片 ID 原则上只能归属 1 个最核心模块，不要把同一个切片重复塞进多个模块。\n"
+        "2. 100% 全覆盖：清单中的每一个切片 ID 都必须被分配到某个模块，严禁遗漏。\n"
+        "3. 体积尽量均衡：参考每个切片的字数，单模块累计字数尽量控制在 15,000 字以内；超大章节请按子主题拆分。\n"
         "每个模块必须给出标题、核心知识点摘要，并在 source_chunk_ids 中精确填入归属该模块的切片 ID 列表。"
     )
     user_prompt = "以下是全量资料的切片考点地图：\n\n" + "\n".join(chunk_map_lines)
@@ -304,6 +372,7 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
         usage_context={"conversation_id": conversation_id},
     )
 
+    normalized_modules = _normalize_module_chunk_assignments(plan.modules, chunks)
     now = utc_now_iso()
     saved_modules: list[dict[str, Any]] = []
     async with get_connection() as conn:
@@ -311,13 +380,8 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
             "DELETE FROM knowledge_modules WHERE conversation_id = ?",
             (conversation_id,),
         )
-        for idx, mod in enumerate(plan.modules):
+        for idx, (mod, filtered_chunk_ids) in enumerate(normalized_modules):
             mod_id = str(uuid.uuid4())
-            filtered_chunk_ids = [
-                cid for cid in mod.source_chunk_ids if cid in valid_chunk_ids
-            ]
-            if not filtered_chunk_ids:
-                filtered_chunk_ids = [c["id"] for c in chunks]
 
             derived_doc_ids = list(
                 dict.fromkeys(

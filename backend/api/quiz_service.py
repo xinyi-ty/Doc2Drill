@@ -18,7 +18,11 @@ from doc2drill.agents.planner import ModuleAllocation, QuizDispatchPlan
 from doc2drill.agents.reviewer import review_batch_questions
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
-from doc2drill.dedup import find_duplicate_indices
+from doc2drill.dedup import (
+    compute_similarity,
+    find_duplicate_indices,
+    retrieve_top_chunks,
+)
 from doc2drill.exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -28,6 +32,130 @@ from doc2drill.parsers import extract_image_ids_from_text
 from doc2drill.vision import enrich_text_with_vision_descriptions
 
 _background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _build_labeled_module_text(
+    mod_chunks: list[dict[str, Any]],
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]]:
+    """Format module chunks with deterministic [C1]..[Cn] labels for citation tracking."""
+    labeled_chunks: dict[str, dict[str, Any]] = {}
+    chunk_id_to_label: dict[str, str] = {}
+    blocks: list[str] = []
+    for idx, chunk in enumerate(mod_chunks, start=1):
+        label = f"C{idx}"
+        labeled_chunks[label] = chunk
+        chunk_id_to_label[str(chunk["id"])] = label
+        blocks.append(
+            f"### [{label}] {chunk['filename']} | {chunk['heading_path'] or '正文'}\n"
+            f"{chunk['content_text']}"
+        )
+    return "\n\n---\n\n".join(blocks), labeled_chunks, chunk_id_to_label
+
+
+def _resolve_question_chunk_ids(
+    raw_ids: list[str],
+    labeled_chunks: dict[str, dict[str, Any]],
+    chunks_by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Map model-emitted chunk labels (C1/C2) or chunk IDs through a strict whitelist."""
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_ids or []:
+        token = str(raw).strip().strip("[]").strip()
+        if not token:
+            continue
+        upper = token.upper()
+        chunk_id: str | None = None
+        if upper in labeled_chunks:
+            chunk_id = str(labeled_chunks[upper]["id"])
+        elif token in chunks_by_id:
+            chunk_id = token
+        if chunk_id and chunk_id not in seen:
+            seen.add(chunk_id)
+            resolved.append(chunk_id)
+    return resolved
+
+
+def _build_targeted_review_text(
+    candidates: list[GeneratedQuestion],
+    labeled_chunks: dict[str, dict[str, Any]],
+    chunk_id_to_label: dict[str, str],
+    mod_chunks: list[dict[str, Any]],
+    chunks_by_id: dict[str, dict[str, Any]],
+    fallback_module_text: str,
+) -> str:
+    """Build focused review source text containing only chunks cited by candidate questions."""
+    selected_ids: list[str] = []
+    seen: set[str] = set()
+    for q in candidates:
+        cited = _resolve_question_chunk_ids(
+            q.source_chunk_ids, labeled_chunks, chunks_by_id
+        )
+        if not cited and mod_chunks:
+            fallback_hits = retrieve_top_chunks(
+                f"{q.stem} {q.answer_hint}", mod_chunks, top_k=2
+            )
+            cited = [str(c["id"]) for c in fallback_hits]
+        elif cited and len(mod_chunks) > len(cited):
+            cited_text = "\n".join(
+                str(chunks_by_id[cid]["content_text"])
+                for cid in cited
+                if cid in chunks_by_id
+            )
+            query_text = f"{q.stem} {q.answer_hint}"
+            if compute_similarity(query_text, cited_text) < 0.08:
+                extra_hits = retrieve_top_chunks(query_text, mod_chunks, top_k=1)
+                for c in extra_hits:
+                    extra_id = str(c["id"])
+                    if extra_id not in cited:
+                        cited.append(extra_id)
+        for cid in cited:
+            if cid not in seen and cid in chunks_by_id:
+                seen.add(cid)
+                selected_ids.append(cid)
+
+    if not selected_ids:
+        return fallback_module_text
+
+    blocks: list[str] = []
+    for cid in selected_ids:
+        c = chunks_by_id[cid]
+        label = chunk_id_to_label.get(cid, cid[:8])
+        blocks.append(
+            f"### [{label}] {c['filename']} | {c['heading_path'] or '正文'}\n"
+            f"{c['content_text']}"
+        )
+    return "\n\n---\n\n".join(blocks)
+
+
+def _assign_target_chunks_for_batch(
+    mod_chunks: list[dict[str, Any]],
+    chunk_id_to_label: dict[str, str],
+    batch_rank: int,
+    total_module_batches: int,
+) -> list[str]:
+    """Assign distinct target chunk slices to each concurrent batch of the same module."""
+    total_chunks = len(mod_chunks)
+    if total_chunks == 0:
+        return []
+
+    if total_module_batches <= 1 or total_chunks == 1:
+        selected = mod_chunks
+    elif total_chunks >= total_module_batches:
+        start = (batch_rank * total_chunks) // total_module_batches
+        end = ((batch_rank + 1) * total_chunks) // total_module_batches
+        selected = mod_chunks[start:end] or [mod_chunks[batch_rank % total_chunks]]
+    else:
+        selected = [mod_chunks[batch_rank % total_chunks]]
+
+    hints: list[str] = []
+    for c in selected:
+        label = chunk_id_to_label.get(str(c["id"]), "")
+        prefix = f"[{label}] " if label else ""
+        title = c.get("heading_path") or c.get("filename") or "正文"
+        summary = str(c.get("chunk_summary") or "").strip()[:80] or "见原文"
+        hints.append(f"{prefix}{title}（{summary}）")
+    return hints
 
 
 def _split_allocation_into_batches(
@@ -118,7 +246,7 @@ async def _load_module_context(
     async with get_connection() as conn:
         chunk_cur = await conn.execute(
             """
-            SELECT c.id, c.heading_path, c.content_text, d.filename
+            SELECT c.id, c.heading_path, c.content_text, c.chunk_summary, d.filename
             FROM document_chunks c
             JOIN documents d ON d.id = c.document_id
             WHERE c.conversation_id = ? AND d.doc_role = 'study_material'
@@ -204,6 +332,15 @@ async def _execute_pending_batches(
             }
         )
 
+        module_batch_groups: dict[str, list[str]] = defaultdict(list)
+        for pb in pending_batches:
+            module_batch_groups[str(pb["module_id"])].append(str(pb["id"]))
+        batch_rank_map: dict[str, tuple[int, int]] = {}
+        for mod_batch_ids in module_batch_groups.values():
+            total_in_mod = len(mod_batch_ids)
+            for rank_idx, b_id in enumerate(mod_batch_ids):
+                batch_rank_map[b_id] = (rank_idx, total_in_mod)
+
         async def _run_one_batch(batch: dict[str, Any]) -> None:
             now = utc_now_iso()
             async with get_connection() as conn:
@@ -230,9 +367,8 @@ async def _execute_pending_batches(
                         mod_title = batch["module_title"]
                         mod_summary = ""
 
-                    module_text = "\n\n---\n\n".join(
-                        f"### {c['filename']} | {c['heading_path'] or '正文'}\n{c['content_text']}"
-                        for c in mod_chunks
+                    module_text, labeled_chunks, chunk_id_to_label = (
+                        _build_labeled_module_text(mod_chunks)
                     )
                     if extract_image_ids_from_text(module_text):
                         module_text = await enrich_text_with_vision_descriptions(
@@ -249,6 +385,13 @@ async def _execute_pending_batches(
                     async with dedup_lock:
                         avoid_snapshot = list(stem_pool[-30:])
 
+                    batch_rank, total_mod_batches = batch_rank_map.get(
+                        str(batch["id"]), (0, 1)
+                    )
+                    target_chunk_hints = _assign_target_chunks_for_batch(
+                        mod_chunks, chunk_id_to_label, batch_rank, total_mod_batches
+                    )
+
                     generated: list[GeneratedQuestion] = []
                     for retry_idx in range(cfg.batch_max_retries + 1):
                         try:
@@ -261,6 +404,7 @@ async def _execute_pending_batches(
                                 reference_style=ref_style,
                                 covered_topics=covered_topics,
                                 avoid_stems=avoid_snapshot,
+                                target_chunk_hints=target_chunk_hints,
                                 usage_context={
                                     "conversation_id": conversation_id,
                                     "quiz_set_id": quiz_set_id,
@@ -292,9 +436,25 @@ async def _execute_pending_batches(
                     candidates = list(generated)
                     reviewed_passed: list[GeneratedQuestion] = []
                     for rev_round in range(cfg.max_review_revisions + 1):
+                        review_source_text = _build_targeted_review_text(
+                            candidates,
+                            labeled_chunks,
+                            chunk_id_to_label,
+                            mod_chunks,
+                            chunks_by_id,
+                            module_text,
+                        )
+                        if extract_image_ids_from_text(review_source_text):
+                            review_source_text = (
+                                await enrich_text_with_vision_descriptions(
+                                    conversation_id,
+                                    review_source_text,
+                                    quiz_set_id=quiz_set_id,
+                                )
+                            )
                         verdicts = await review_batch_questions(
                             module_title=mod_title,
-                            module_text=module_text,
+                            module_text=review_source_text,
                             questions=candidates,
                             reference_stems=ref_sample_stems,
                             usage_context={
@@ -409,12 +569,15 @@ async def _execute_pending_batches(
                             if q.rubric_points
                             else None
                         )
+                        resolved_chunk_ids = _resolve_question_chunk_ids(
+                            q.source_chunk_ids, labeled_chunks, chunks_by_id
+                        )
                         await conn.execute(
                             """
                             INSERT INTO questions
                             (id, quiz_set_id, batch_id, module_id, module_title, question_type,
-                             stem, options, correct_answer, answer_hint, rubric_points, sort_order)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             stem, options, correct_answer, answer_hint, rubric_points, source_chunk_ids, sort_order)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 q_id,
@@ -430,6 +593,7 @@ async def _execute_pending_batches(
                                 json.dumps(q.correct_answer, ensure_ascii=False),
                                 q.answer_hint,
                                 rubric_json,
+                                json.dumps(resolved_chunk_ids, ensure_ascii=False),
                                 next_order,
                             ),
                         )

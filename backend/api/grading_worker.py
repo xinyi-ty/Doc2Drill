@@ -83,6 +83,7 @@ class GradingWorker:
                     """
                     SELECT j.id AS job_id, j.attempt_id, j.question_id, j.retry_count,
                            a.user_answer, q.quiz_set_id, qs.conversation_id,
+                           q.module_id, q.source_chunk_ids,
                            q.question_type, q.stem, q.options,
                            q.correct_answer, q.answer_hint, q.rubric_points
                     FROM grading_jobs j
@@ -128,6 +129,11 @@ class GradingWorker:
             rubric_points = (
                 json.loads(job["rubric_points"]) if job.get("rubric_points") else None
             )
+            source_chunk_ids = (
+                json.loads(job["source_chunk_ids"])
+                if job.get("source_chunk_ids")
+                else []
+            )
 
             result = await grade_attempt(
                 question_type=job["question_type"],
@@ -137,6 +143,8 @@ class GradingWorker:
                 answer_hint=job["answer_hint"],
                 user_answer=user_answer,
                 rubric_points=rubric_points,
+                source_chunk_ids=source_chunk_ids,
+                module_id=job.get("module_id"),
                 usage_context={
                     "conversation_id": job["conversation_id"],
                     "quiz_set_id": job["quiz_set_id"],

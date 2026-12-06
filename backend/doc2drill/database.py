@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS questions (
     correct_answer TEXT NOT NULL,
     answer_hint TEXT NOT NULL,
     rubric_points TEXT,
+    source_chunk_ids TEXT NOT NULL DEFAULT '[]',
     sort_order INTEGER NOT NULL,
     FOREIGN KEY (quiz_set_id) REFERENCES quiz_sets(id) ON DELETE CASCADE
 );
@@ -298,6 +299,9 @@ async def init_db() -> None:
         )
         await _ensure_column(conn, "questions", "batch_id", "TEXT")
         await _ensure_column(conn, "questions", "rubric_points", "TEXT")
+        await _ensure_column(
+            conn, "questions", "source_chunk_ids", "TEXT NOT NULL DEFAULT '[]'"
+        )
         await _ensure_column(
             conn, "question_attempts", "grading_source", "TEXT NOT NULL DEFAULT 'llm'"
         )
