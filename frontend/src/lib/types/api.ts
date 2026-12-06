@@ -74,6 +74,7 @@ export interface MessageItem {
   content: string
   message_type: 'text' | 'quiz_card'
   quiz_set_id: string | null
+  image_urls?: string[]
   created_at: string
 }
 

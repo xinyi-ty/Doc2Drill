@@ -1,5 +1,6 @@
 """Conversations and source document management endpoints."""
 
+import asyncio
 import json
 import uuid
 from typing import Optional
@@ -8,6 +9,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from loguru import logger
 
 from api.models import (
+    BatchDeleteDocumentsRequest,
     ConversationDetailResponse,
     ConversationResponse,
     CreateConversationRequest,
@@ -24,7 +26,11 @@ from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.exceptions import Doc2DrillError, InvalidInputError, NotFoundError
 from doc2drill.llm_client import get_llm_config
-from doc2drill.parsers import chunk_document, parse_document
+from doc2drill.parsers import (
+    ExtractedImage,
+    chunk_document,
+    parse_document_with_images,
+)
 
 router = APIRouter()
 
@@ -231,6 +237,21 @@ async def get_conversation_detail(
             )
             msg_rows = await msg_cur.fetchall()
 
+            img_cur = await conn.execute(
+                """
+                SELECT id, message_id
+                FROM chat_images
+                WHERE conversation_id = ?
+                ORDER BY image_index ASC
+                """,
+                (conversation_id,),
+            )
+            images_by_msg: dict[str, list[str]] = {}
+            for img_row in await img_cur.fetchall():
+                images_by_msg.setdefault(str(img_row["message_id"]), []).append(
+                    f"/api/chat-images/{img_row['id']}"
+                )
+
             qs_cur = await conn.execute(
                 """
                 SELECT id, conversation_id, title, total_count, completed_batches, total_batches,
@@ -248,7 +269,13 @@ async def get_conversation_detail(
             total_char_count=total_chars,
             modules=modules,
             reference_profile=ref_profile,
-            messages=[MessageResponse(**dict(r)) for r in msg_rows],
+            messages=[
+                MessageResponse(
+                    **dict(r),
+                    image_urls=images_by_msg.get(str(r["id"]), []),
+                )
+                for r in msg_rows
+            ],
             quiz_sets=[QuizSetSummaryResponse(**dict(r)) for r in qs_rows],
         )
     except HTTPException:
@@ -277,7 +304,7 @@ async def upload_document(
         await get_llm_config("agent1")
 
         doc_cfg = get_project_config().documents
-        upload_items: list[tuple[str, str]] = []
+        upload_items: list[tuple[str, str, list[ExtractedImage]]] = []
         incoming_files = list(files or [])
         if file is not None:
             incoming_files.append(file)
@@ -290,16 +317,20 @@ async def upload_document(
                     allowed_str = " / ".join(doc_cfg.allowed_extensions)
                     raise InvalidInputError(f"仅支持上传 {allowed_str} 格式的资料")
                 raw_bytes = await item.read()
-                parsed_text = parse_document(raw_name, raw_bytes)
-                if not parsed_text:
+                parsed = await asyncio.to_thread(
+                    parse_document_with_images, raw_name, raw_bytes
+                )
+                if not parsed.text:
                     raise InvalidInputError(f"文件 {raw_name} 未提取到有效文本内容")
-                upload_items.append((raw_name, parsed_text))
+                upload_items.append((raw_name, parsed.text, parsed.images))
         elif content is not None and content.strip():
-            upload_items.append(((filename or "粘贴资料.md").strip(), content.strip()))
+            upload_items.append(
+                ((filename or "粘贴资料.md").strip(), content.strip(), [])
+            )
         else:
             raise InvalidInputError("请提供文件或非空文本内容")
 
-        new_chars = sum(len(t) for _, t in upload_items)
+        new_chars = sum(len(t) for _, t, _ in upload_items)
         async with get_connection() as conn:
             cur = await conn.execute(
                 "SELECT COALESCE(SUM(char_count), 0) AS total FROM documents WHERE conversation_id = ?",
@@ -317,7 +348,7 @@ async def upload_document(
         now = utc_now_iso()
         inserted_docs: list[tuple[str, str]] = []
         async with get_connection() as conn:
-            for doc_name, parsed_text in upload_items:
+            for doc_name, parsed_text, parsed_images in upload_items:
                 doc_id = str(uuid.uuid4())
                 await conn.execute(
                     """
@@ -326,6 +357,27 @@ async def upload_document(
                     """,
                     (doc_id, conversation_id, doc_name, doc_role, parsed_text, len(parsed_text), now),
                 )
+                for img in parsed_images:
+                    await conn.execute(
+                        """
+                        INSERT INTO document_images
+                        (id, document_id, conversation_id, image_index, mime_type, width, height, ocr_text, context_hint, image_bytes, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            img.image_id,
+                            doc_id,
+                            conversation_id,
+                            img.image_index,
+                            img.mime_type,
+                            img.width,
+                            img.height,
+                            img.ocr_text,
+                            img.context_hint,
+                            img.image_bytes,
+                            now,
+                        ),
+                    )
                 if doc_role == "study_material":
                     chunks = chunk_document(
                         parsed_text,
@@ -416,79 +468,104 @@ async def get_document_content(
         raise HTTPException(status_code=500, detail="获取资料内容失败")
 
 
+async def _delete_documents_impl(conversation_id: str, doc_ids: list[str]) -> dict:
+    """Delete one or more documents in one transaction and trigger at most one replan."""
+    unique_ids = list(dict.fromkeys(doc_ids))
+    if not unique_ids:
+        raise InvalidInputError("请至少选择一份要删除的资料")
+
+    await _ensure_conversation_exists(conversation_id)
+    placeholders = ",".join("?" for _ in unique_ids)
+
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            f"SELECT id, doc_role FROM documents WHERE conversation_id = ? AND id IN ({placeholders})",
+            (conversation_id, *unique_ids),
+        )
+        rows = await cur.fetchall()
+        if not rows:
+            raise NotFoundError("要删除的资料不存在")
+
+        deleted_by_role: dict[str, int] = {}
+        for row in rows:
+            role = row["doc_role"]
+            deleted_by_role[role] = deleted_by_role.get(role, 0) + 1
+
+        remaining_by_role: dict[str, int] = {}
+        for role, del_cnt in deleted_by_role.items():
+            cnt_cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM documents WHERE conversation_id = ? AND doc_role = ?",
+                (conversation_id, role),
+            )
+            cnt_row = await cnt_cur.fetchone()
+            total_in_role = int(cnt_row["cnt"]) if cnt_row else 0
+            remaining_by_role[role] = max(0, total_in_role - del_cnt)
+
+        plan_study = remaining_by_role.get("study_material", 0) > 0
+        plan_ref = remaining_by_role.get("reference_bank", 0) > 0
+        if plan_study or plan_ref:
+            await get_llm_config("agent1")
+
+        now = utc_now_iso()
+        found_ids = [row["id"] for row in rows]
+        del_placeholders = ",".join("?" for _ in found_ids)
+        await conn.execute(
+            f"DELETE FROM documents WHERE conversation_id = ? AND id IN ({del_placeholders})",
+            (conversation_id, *found_ids),
+        )
+
+        if "study_material" in deleted_by_role and remaining_by_role["study_material"] == 0:
+            await conn.execute(
+                "DELETE FROM knowledge_modules WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            await conn.execute(
+                "UPDATE conversations SET planning_status = 'idle', planning_error = NULL, planning_version = planning_version + 1, updated_at = ? WHERE id = ?",
+                (now, conversation_id),
+            )
+        else:
+            await conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (now, conversation_id),
+            )
+
+        if "reference_bank" in deleted_by_role and remaining_by_role["reference_bank"] == 0:
+            await conn.execute(
+                "DELETE FROM reference_profiles WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+
+        await conn.commit()
+
+    if plan_study or plan_ref:
+        await spawn_planning(
+            conversation_id,
+            plan_study=plan_study,
+            plan_ref=plan_ref,
+        )
+        next_planning_status = "planning"
+    else:
+        conv_after = await _ensure_conversation_exists(conversation_id)
+        next_planning_status = conv_after["planning_status"]
+
+    docs, total_chars, modules, ref_profile = await _load_modules_and_docs(
+        conversation_id
+    )
+    return {
+        "documents": [d.model_dump() for d in docs],
+        "total_char_count": total_chars,
+        "modules": [m.model_dump() for m in modules],
+        "reference_profile": ref_profile.model_dump() if ref_profile else None,
+        "planning_status": next_planning_status,
+        "planning_error": None,
+    }
+
+
 @router.delete("/conversations/{conversation_id}/documents/{doc_id}")
 async def delete_document(conversation_id: str, doc_id: str) -> dict:
     """Delete a source document and trigger Agent 1 to re-plan remaining modules."""
     try:
-        await _ensure_conversation_exists(conversation_id)
-        async with get_connection() as conn:
-            cur = await conn.execute(
-                "SELECT id, doc_role FROM documents WHERE id = ? AND conversation_id = ?",
-                (doc_id, conversation_id),
-            )
-            row = await cur.fetchone()
-            if not row:
-                raise NotFoundError("要删除的资料不存在")
-            doc_role = row["doc_role"]
-
-            count_cur = await conn.execute(
-                "SELECT COUNT(*) AS cnt FROM documents WHERE conversation_id = ? AND doc_role = ?",
-                (conversation_id, doc_role),
-            )
-            cnt_row = await count_cur.fetchone()
-            remaining_after = (int(cnt_row["cnt"]) if cnt_row else 0) - 1
-            if remaining_after > 0:
-                await get_llm_config("agent1")
-
-            now = utc_now_iso()
-            await conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-            if remaining_after == 0 and doc_role == "study_material":
-                await conn.execute(
-                    "DELETE FROM knowledge_modules WHERE conversation_id = ?",
-                    (conversation_id,),
-                )
-                await conn.execute(
-                    "UPDATE conversations SET planning_status = 'idle', planning_error = NULL, planning_version = planning_version + 1, updated_at = ? WHERE id = ?",
-                    (now, conversation_id),
-                )
-            elif remaining_after == 0 and doc_role == "reference_bank":
-                await conn.execute(
-                    "DELETE FROM reference_profiles WHERE conversation_id = ?",
-                    (conversation_id,),
-                )
-                await conn.execute(
-                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                    (now, conversation_id),
-                )
-            else:
-                await conn.execute(
-                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                    (now, conversation_id),
-                )
-            await conn.commit()
-
-        if remaining_after > 0:
-            await spawn_planning(
-                conversation_id,
-                plan_study=(doc_role == "study_material"),
-                plan_ref=(doc_role == "reference_bank"),
-            )
-            next_planning_status = "planning"
-        else:
-            conv_after = await _ensure_conversation_exists(conversation_id)
-            next_planning_status = conv_after["planning_status"]
-
-        docs, total_chars, modules, ref_profile = await _load_modules_and_docs(
-            conversation_id
-        )
-        return {
-            "documents": [d.model_dump() for d in docs],
-            "total_char_count": total_chars,
-            "modules": [m.model_dump() for m in modules],
-            "reference_profile": ref_profile.model_dump() if ref_profile else None,
-            "planning_status": next_planning_status,
-            "planning_error": None,
-        }
+        return await _delete_documents_impl(conversation_id, [doc_id])
     except HTTPException:
         raise
     except Doc2DrillError:
@@ -496,6 +573,22 @@ async def delete_document(conversation_id: str, doc_id: str) -> dict:
     except Exception as exc:
         logger.exception(f"Failed to delete document: {exc}")
         raise HTTPException(status_code=500, detail="删除资料失败")
+
+
+@router.post("/conversations/{conversation_id}/documents/batch-delete")
+async def batch_delete_documents(
+    conversation_id: str, payload: BatchDeleteDocumentsRequest
+) -> dict:
+    """Delete multiple source documents in one batch and trigger at most one replan."""
+    try:
+        return await _delete_documents_impl(conversation_id, payload.doc_ids)
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to batch delete documents: {exc}")
+        raise HTTPException(status_code=500, detail="批量删除资料失败")
 
 
 @router.post("/conversations/{conversation_id}/replan")

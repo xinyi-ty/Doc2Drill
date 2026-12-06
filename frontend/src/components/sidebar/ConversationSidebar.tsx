@@ -201,25 +201,36 @@ export function ConversationSidebar({ onOpenSettings }: ConversationSidebarProps
                 return (
                   <div
                     key={conv.id}
-                    className={`group relative flex items-center rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setActiveConversationId(conv.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setActiveConversationId(conv.id)
+                      }
+                    }}
+                    className={`group relative flex cursor-pointer items-center rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
                       isActive
-                        ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
+                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                         : 'text-[var(--text-primary)]/85 hover:bg-[var(--bg-hover)]'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => setActiveConversationId(conv.id)}
-                      className="min-w-0 flex-1 pr-1 text-left"
+                    <span className="min-w-0 flex-1 truncate">
+                      {conv.title}
+                    </span>
+                    <div
+                      className={`pointer-events-none absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md pl-2 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 ${
+                        isActive ? 'bg-[var(--bg-active)]' : 'bg-[var(--bg-hover)]'
+                      }`}
                     >
-                      <span className="block truncate">{conv.title}</span>
-                    </button>
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={(e) => {
+                          e.stopPropagation()
                           setRenamingTarget({ id: conv.id, title: conv.title })
-                        }
+                        }}
+                        onKeyDown={(e) => e.stopPropagation()}
                         title="重命名"
                         aria-label="重命名对话"
                         className="rounded p-1 text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
@@ -228,7 +239,11 @@ export function ConversationSidebar({ onOpenSettings }: ConversationSidebarProps
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDelete(conv.id)}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleDelete(conv.id)
+                        }}
+                        onKeyDown={(e) => e.stopPropagation()}
                         title="删除对话"
                         aria-label="删除对话"
                         className="rounded p-1 text-[var(--text-muted)] transition-colors hover:text-[var(--status-error)]"

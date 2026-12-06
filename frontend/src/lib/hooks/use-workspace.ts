@@ -154,6 +154,27 @@ export function useDeleteDocument(conversationId: string | null) {
   })
 }
 
+export function useBatchDeleteDocuments(conversationId: string | null) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (docIds: string[]) => {
+      if (!conversationId) throw new Error('对话无效')
+      return conversationsApi.batchDeleteDocuments(conversationId, docIds)
+    },
+    onSuccess: (_, docIds) => {
+      if (conversationId) {
+        queryClient.invalidateQueries({
+          queryKey: QUERY_KEYS.conversationDetail(conversationId),
+        })
+      }
+      toast.success(`已批量删除 ${docIds.length} 份资料`)
+    },
+    onError: (err: unknown) => {
+      toast.error(getApiErrorMessage(err, '批量删除资料失败'))
+    },
+  })
+}
+
 export function useReplanModules(conversationId: string | null) {
   const queryClient = useQueryClient()
   return useMutation({
@@ -180,14 +201,16 @@ export function useSendChatMessage(conversationId: string | null) {
   return useMutation({
     mutationFn: ({
       message,
+      images,
       targetConversationId,
     }: {
       message: string
+      images?: string[]
       targetConversationId?: string
     }) => {
       const id = targetConversationId ?? conversationId
       if (!id) throw new Error('请先选择或新建对话')
-      return chatApi.send(id, message)
+      return chatApi.send(id, message, images ?? [])
     },
     onSuccess: (_, { targetConversationId }) => {
       const id = targetConversationId ?? conversationId

@@ -24,6 +24,8 @@ from doc2drill.exceptions import (
     ConfigurationError,
     InvalidInputError,
 )
+from doc2drill.parsers import extract_image_ids_from_text
+from doc2drill.vision import enrich_text_with_vision_descriptions
 
 _background_tasks: set[asyncio.Task[None]] = set()
 
@@ -232,6 +234,10 @@ async def _execute_pending_batches(
                         f"### {c['filename']} | {c['heading_path'] or '正文'}\n{c['content_text']}"
                         for c in mod_chunks
                     )
+                    if extract_image_ids_from_text(module_text):
+                        module_text = await enrich_text_with_vision_descriptions(
+                            conversation_id, module_text, quiz_set_id=quiz_set_id
+                        )
                     alloc = ModuleAllocation(
                         module_id=batch["module_id"],
                         module_title=mod_title,

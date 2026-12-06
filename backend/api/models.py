@@ -2,7 +2,7 @@
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class SettingsResponse(BaseModel):
@@ -39,6 +39,12 @@ class UpdateConversationRequest(BaseModel):
     """Request to rename a conversation."""
 
     title: str = Field(..., min_length=1, max_length=120)
+
+
+class BatchDeleteDocumentsRequest(BaseModel):
+    """Delete multiple source documents in a single request."""
+
+    doc_ids: list[str] = Field(..., min_length=1)
 
 
 class DocumentResponse(BaseModel):
@@ -88,6 +94,7 @@ class MessageResponse(BaseModel):
     content: str
     message_type: Literal["text", "quiz_card"]
     quiz_set_id: Optional[str] = None
+    image_urls: list[str] = Field(default_factory=list)
     created_at: str
 
 
@@ -122,7 +129,19 @@ class ConversationDetailResponse(BaseModel):
 class ChatMessageRequest(BaseModel):
     """User chat input payload."""
 
-    message: str = Field(..., min_length=1, max_length=4000)
+    message: str = Field("", max_length=4000)
+    images: list[str] = Field(
+        default_factory=list,
+        max_length=4,
+        description="可选 Base64 Data URL 图片列表（最多 4 张）",
+    )
+
+    @model_validator(mode="after")
+    def validate_non_empty(self) -> "ChatMessageRequest":
+        """Require either non-empty message text or at least one image."""
+        if not self.message.strip() and not self.images:
+            raise ValueError("消息内容和图片不能同时为空")
+        return self
 
 
 class ChatMessageResponse(BaseModel):

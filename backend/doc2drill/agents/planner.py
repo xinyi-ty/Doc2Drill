@@ -11,6 +11,7 @@ from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, utc_now_iso
 from doc2drill.dedup import retrieve_top_chunks
 from doc2drill.llm_client import call_llm_structured
+from doc2drill.vision import enrich_text_with_vision_descriptions
 from doc2drill.weakness import build_weakness_profile, format_weakness_summary
 
 
@@ -437,6 +438,7 @@ async def route_chat_message(
     conversation_id: str,
     user_message: str,
     recent_messages: list[dict[str, Any]],
+    uploaded_images: Optional[list[tuple[str, bytes]]] = None,
 ) -> ChatRouteDecision:
     """Interpret user intent (Q&A with top-K chunk retrieval, delete, or quiz dispatch)."""
     async with get_connection() as conn:
@@ -468,6 +470,10 @@ async def route_chat_message(
         f"### {c['filename']} | {c['heading_path'] or '正文'}\n{c['content_text']}"
         for c in top_chunks
     )
+    if retrieved_text:
+        retrieved_text = await enrich_text_with_vision_descriptions(
+            conversation_id, retrieved_text
+        )
 
     doc_summary_lines = [
         f"- ID: {d['id']} | 文件名: {d['filename']} | 类型: {d['doc_role']} ({d['char_count']} 字)"
@@ -485,7 +491,7 @@ async def route_chat_message(
     system_prompt = (
         "你是 DOC2Drill 的主 Agent（Agent 1），兼任资料答疑助手、资料管理员与出题调度器。\n"
         "根据用户输入与当前资料库状态，判断意图并严格输出 JSON：\n"
-        "1. intent = 'qa'：用户询问知识点、要求总结、或普通交流。请结合当前知识模块与检索到的原文切片认真回答（若尚未上传资料，如实说明并引导上传）。\n"
+        "1. intent = 'qa'：用户询问知识点、要求总结、上传图片提问或普通交流。请结合当前知识模块、检索到的原文切片（含【关联图片视觉精解】）以及用户上传的图片认真回答；严禁在回复中直接输出内部 `[图片 id=...]` 占位标记。\n"
         "2. intent = 'delete_document'：用户明确要求删除某份已上传的资料或参考题库文件。在 target_doc_ids 中填入匹配到的资料 ID。\n"
         "3. intent = 'generate_quiz'：用户要求出题/生成练习题/自适应强化补题。必须满足：\n"
         "   - 若当前没有学习资料或知识模块，不可强行出题，应改为 intent = 'qa' 并提示先上传学习资料。\n"
@@ -510,5 +516,6 @@ async def route_chat_message(
         ChatRouteDecision,
         role="agent1",
         max_tokens=4096,
+        images=uploaded_images,
         usage_context={"conversation_id": conversation_id},
     )

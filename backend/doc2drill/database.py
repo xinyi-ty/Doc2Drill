@@ -85,6 +85,23 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS document_images (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    image_index INTEGER NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'image/png',
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    ocr_text TEXT NOT NULL DEFAULT '',
+    context_hint TEXT NOT NULL DEFAULT '',
+    vision_description TEXT NOT NULL DEFAULT '',
+    image_bytes BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS reference_profiles (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL UNIQUE,
@@ -115,6 +132,18 @@ CREATE TABLE IF NOT EXISTS messages (
     message_type TEXT NOT NULL DEFAULT 'text',
     quiz_set_id TEXT,
     created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_images (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    image_index INTEGER NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'image/png',
+    image_bytes BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 

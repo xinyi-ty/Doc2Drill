@@ -62,6 +62,17 @@ export const conversationsApi = {
         reference_profile: ReferenceProfile | null
       }>(`/conversations/${conversationId}/documents/${docId}`)
     ).data,
+  batchDeleteDocuments: async (conversationId: string, docIds: string[]) =>
+    (
+      await apiClient.post<{
+        documents: DocumentItem[]
+        total_char_count: number
+        modules: KnowledgeModule[]
+        reference_profile: ReferenceProfile | null
+      }>(`/conversations/${conversationId}/documents/batch-delete`, {
+        doc_ids: docIds,
+      })
+    ).data,
   replan: async (conversationId: string) =>
     (
       await apiClient.post<{ planning_status: string }>(
@@ -71,11 +82,15 @@ export const conversationsApi = {
 }
 
 export const chatApi = {
-  send: async (conversationId: string, message: string) =>
+  send: async (
+    conversationId: string,
+    message: string,
+    images: string[] = []
+  ) =>
     (
       await apiClient.post<ChatMessageResponse>(
         `/conversations/${conversationId}/chat`,
-        { message }
+        { message, images }
       )
     ).data,
 }

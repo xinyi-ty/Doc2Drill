@@ -294,3 +294,47 @@ async def test_startup_recovery_resets_interrupted_tasks(tmp_path: Path) -> None
     assert qs_row["status"] == "partial_failed"
     assert att_row["grading_status"] == "queued"
     assert job_row["status"] == "queued"
+
+
+async def test_batch_delete_documents_triggers_single_replan(client, tmp_path: Path) -> None:
+    """Verify batch deleting multiple documents triggers at most one background replan."""
+    res = await client.post("/api/conversations", json={"title": "Batch Delete"})
+    assert res.status_code == 200
+    conv_id = res.json()["id"]
+
+    now = utc_now_iso()
+    doc_ids = [str(uuid.uuid4()) for _ in range(3)]
+    async with get_connection() as conn:
+        for idx, doc_id in enumerate(doc_ids):
+            await conn.execute(
+                """
+                INSERT INTO documents (id, conversation_id, filename, doc_role, content_text, char_count, created_at)
+                VALUES (?, ?, ?, 'study_material', 'hello', 5, ?)
+                """,
+                (doc_id, conv_id, f"doc_{idx}.md", now),
+            )
+        await conn.commit()
+
+    with patch("api.routers.conversations.spawn_planning", new=AsyncMock()) as mock_spawn:
+        del_partial = await client.post(
+            f"/api/conversations/{conv_id}/documents/batch-delete",
+            json={"doc_ids": doc_ids[:2]},
+        )
+        assert del_partial.status_code == 200
+        body = del_partial.json()
+        assert len(body["documents"]) == 1
+        assert body["documents"][0]["id"] == doc_ids[2]
+        assert body["planning_status"] == "planning"
+        assert mock_spawn.await_count == 1
+        mock_spawn.assert_awaited_once_with(conv_id, plan_study=True, plan_ref=False)
+
+    with patch("api.routers.conversations.spawn_planning", new=AsyncMock()) as mock_spawn_zero:
+        del_last = await client.post(
+            f"/api/conversations/{conv_id}/documents/batch-delete",
+            json={"doc_ids": [doc_ids[2]]},
+        )
+        assert del_last.status_code == 200
+        body_last = del_last.json()
+        assert len(body_last["documents"]) == 0
+        assert body_last["planning_status"] == "idle"
+        assert mock_spawn_zero.await_count == 0

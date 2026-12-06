@@ -1,5 +1,6 @@
 """OpenAI-compatible async LLM client, error classification, and JSON parsing."""
 
+import base64
 import json
 import re
 import time
@@ -194,6 +195,24 @@ async def call_llm_text(
         await client.close()
 
 
+def _build_user_content(
+    user_prompt: str, images: Optional[list[tuple[str, bytes]]] = None
+) -> Any:
+    """Build plain text or OpenAI-compatible multimodal user content."""
+    if not images:
+        return user_prompt
+    content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+    for mime_type, raw_bytes in images:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+            }
+        )
+    return content
+
+
 async def call_llm_structured(
     system_prompt: str,
     user_prompt: str,
@@ -203,6 +222,7 @@ async def call_llm_structured(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     max_retries: int = 2,
+    images: Optional[list[tuple[str, bytes]]] = None,
     usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> T:
     """Invoke the LLM and validate JSON output against a Pydantic v2 schema."""
@@ -212,7 +232,7 @@ async def call_llm_structured(
         api_key=cfg.api_key, base_url=cfg.base_url, timeout=timeout_sec
     )
     schema_hint = json.dumps(schema_model.model_json_schema(), ensure_ascii=False)
-    messages: list[dict[str, str]] = [
+    messages: list[dict[str, Any]] = [
         {
             "role": "system",
             "content": (
@@ -221,7 +241,7 @@ async def call_llm_structured(
                 f"输出必须符合以下 JSON Schema：\n{schema_hint}"
             ),
         },
-        {"role": "user", "content": user_prompt},
+        {"role": "user", "content": _build_user_content(user_prompt, images)},
     ]
 
     last_error = ""
@@ -382,5 +402,47 @@ async def call_llm_structured_with_tools(
                     }
                 )
         raise ExternalServiceError(f"模型输出结构化 JSON 连续失败: {last_error}")
+    finally:
+        await client.close()
+
+
+async def call_llm_vision_text(
+    system_prompt: str,
+    user_prompt: str,
+    images: list[tuple[str, bytes]],
+    *,
+    role: str = "agent2",
+    temperature: float = 0.2,
+    max_tokens: int = 1200,
+    usage_context: Optional[dict[str, Optional[str]]] = None,
+) -> str:
+    """Invoke a multimodal chat completion endpoint with text and base64-encoded images."""
+    cfg = await get_llm_config(role)
+    timeout_sec = get_project_config().llm.request_timeout_sec
+    client = AsyncOpenAI(
+        api_key=cfg.api_key, base_url=cfg.base_url, timeout=timeout_sec
+    )
+    user_content = _build_user_content(user_prompt, images)
+    messages: list[Any] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    try:
+        t0 = time.perf_counter()
+        response = await client.chat.completions.create(
+            model=cfg.model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        await _record_usage(role, cfg.model, response.usage, latency_ms, usage_context)
+        content = response.choices[0].message.content or ""
+        return THINK_TAG_RE.sub("", content).strip()
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        exc_cls, msg = classify_error(exc)
+        raise exc_cls(msg) from exc
     finally:
         await client.close()

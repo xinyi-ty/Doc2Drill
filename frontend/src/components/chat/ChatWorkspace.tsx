@@ -7,6 +7,7 @@ import {
   Check,
   Copy,
   FileUp,
+  ImagePlus,
   Loader2,
   PanelLeftOpen,
   PanelRight,
@@ -36,6 +37,23 @@ interface ChatWorkspaceProps {
 }
 
 const ACCEPTED_EXTENSIONS = new Set(['.txt', '.md', '.pdf', '.docx', '.pptx'])
+const MAX_CHAT_IMAGES = 4
+const MAX_CHAT_IMAGE_BYTES = 5 * 1024 * 1024
+
+interface PendingChatImage {
+  id: string
+  name: string
+  dataUrl: string
+}
+
+function readImageAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(new Error(`读取图片 ${file.name} 失败`))
+    reader.readAsDataURL(file)
+  })
+}
 
 function isSupportedFile(file: File): boolean {
   const idx = file.name.lastIndexOf('.')
@@ -152,11 +170,13 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   const [isCreatingPending, setIsCreatingPending] = useState(false)
   const [isDragOver, setIsDragOver] = useState(false)
   const [pendingDropFiles, setPendingDropFiles] = useState<File[] | null>(null)
+  const [pendingImages, setPendingImages] = useState<PendingChatImage[]>([])
 
   const dragCounterRef = useRef(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const studyFileInputRef = useRef<HTMLInputElement>(null)
   const refFileInputRef = useRef<HTMLInputElement>(null)
+  const chatImageInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -191,12 +211,75 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     }
   }
 
+  const appendChatImages = async (files: File[]) => {
+    const imageFiles = files.filter((f) => f.type.startsWith('image/'))
+    if (imageFiles.length === 0) return
+
+    const remaining = MAX_CHAT_IMAGES - pendingImages.length
+    if (remaining <= 0) {
+      toast.error(`单次最多上传 ${MAX_CHAT_IMAGES} 张图片`)
+      return
+    }
+    const accepted: PendingChatImage[] = []
+    for (const file of imageFiles.slice(0, remaining)) {
+      if (file.size > MAX_CHAT_IMAGE_BYTES) {
+        toast.error(`图片 ${file.name} 超过 5MB 限制`)
+        continue
+      }
+      try {
+        const dataUrl = await readImageAsDataUrl(file)
+        accepted.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name || '粘贴图片.png',
+          dataUrl,
+        })
+      } catch {
+        toast.error(`读取图片 ${file.name} 失败`)
+      }
+    }
+    if (imageFiles.length > remaining) {
+      toast.error(`单次最多附带 ${MAX_CHAT_IMAGES} 张图片，已截取前 ${remaining} 张`)
+    }
+    if (accepted.length > 0) {
+      setPendingImages((prev) => [...prev, ...accepted])
+    }
+  }
+
+  const handleChatImagesChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const selected = Array.from(e.target.files ?? [])
+    e.target.value = ''
+    await appendChatImages(selected)
+  }
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? [])
+    const imageFiles = items
+      .filter((item) => item.type.startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter((f): f is File => f !== null)
+    if (imageFiles.length > 0) {
+      e.preventDefault()
+      await appendChatImages(imageFiles)
+    }
+  }
+
   const handleSend = async () => {
     const text = input.trim()
-    if (!text || sendMessage.isPending || isCreatingPending) return
+    if ((!text && pendingImages.length === 0) || sendMessage.isPending || isCreatingPending) {
+      return
+    }
+    const imagesToSend = pendingImages.map((img) => img.dataUrl)
     setInput('')
-    const targetId = await ensureConversationId(text.slice(0, 24))
-    sendMessage.mutate({ message: text, targetConversationId: targetId })
+    setPendingImages([])
+    const fallbackTitle = text ? text.slice(0, 24) : '图片提问'
+    const targetId = await ensureConversationId(fallbackTitle)
+    sendMessage.mutate({
+      message: text,
+      images: imagesToSend,
+      targetConversationId: targetId,
+    })
   }
 
   const uploadSelectedFiles = async (selected: File[], docRole: DocumentRole) => {
@@ -275,7 +358,8 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     (detail?.quiz_sets ?? []).map((qs) => [qs.id, qs])
   )
 
-  const hasTyped = input.trim().length > 0
+  const hasComposerContent =
+    input.trim().length > 0 || pendingImages.length > 0
   const isBusy =
     uploadDocs.isPending || sendMessage.isPending || isCreatingPending
 
@@ -297,19 +381,58 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         onChange={(e) => handleFilesChange(e, 'reference_bank')}
         className="hidden"
       />
+      <input
+        ref={chatImageInputRef}
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/webp"
+        onChange={handleChatImagesChange}
+        className="hidden"
+      />
+
+      {pendingImages.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          {pendingImages.map((img) => (
+            <div
+              key={img.id}
+              className="group relative h-12 w-12 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={img.dataUrl}
+                alt={img.name}
+                className="h-full w-full object-cover"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  setPendingImages((prev) =>
+                    prev.filter((item) => item.id !== img.id)
+                  )
+                }
+                aria-label={`移除图片 ${img.name}`}
+                className="absolute top-0.5 right-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white opacity-90 transition-opacity hover:bg-black"
+              >
+                <X className="h-2.5 w-2.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       <textarea
         ref={textareaRef}
         rows={1}
         value={input}
         onChange={(e) => setInput(e.target.value)}
+        onPaste={handlePaste}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault()
             handleSend()
           }
         }}
-        placeholder="提问资料内容，或让 Agent 出题..."
+        placeholder="提问资料内容、粘贴图片，或让 Agent 出题..."
         className="max-h-[140px] min-h-[26px] w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
       />
 
@@ -335,6 +458,16 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           >
             <BookMarked className="h-4 w-4" />
           </button>
+          <button
+            type="button"
+            onClick={() => chatImageInputRef.current?.click()}
+            disabled={sendMessage.isPending || isCreatingPending}
+            title="上传图片提问（支持 PNG / JPG / WEBP，也可直接 Ctrl+V 粘贴截图）"
+            aria-label="上传图片提问"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+          >
+            <ImagePlus className="h-4 w-4" />
+          </button>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -348,11 +481,11 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           <button
             type="button"
             onClick={handleSend}
-            disabled={!hasTyped || isBusy}
+            disabled={!hasComposerContent || isBusy}
             aria-label="发送消息"
             title="发送 (Enter)"
             className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
-              hasTyped && !isBusy
+              hasComposerContent && !isBusy
                 ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)]'
                 : 'bg-[var(--bg-active)] text-[var(--text-muted)]'
             }`}
@@ -506,7 +639,33 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                             : 'w-full text-[var(--text-primary)]'
                         }`}
                       >
-                        <MarkdownContent content={msg.content} />
+                        {msg.image_urls && msg.image_urls.length > 0 && (
+                          <div
+                            className={`flex flex-wrap gap-2 ${
+                              msg.content.trim().length > 0 ? 'mb-2' : ''
+                            }`}
+                          >
+                            {msg.image_urls.map((imgUrl, idx) => (
+                              <a
+                                key={`${msg.id}-img-${idx}`}
+                                href={imgUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="block overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-opacity hover:opacity-90"
+                              >
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={imgUrl}
+                                  alt={`上传图片 ${idx + 1}`}
+                                  className="max-h-48 max-w-[240px] object-contain"
+                                />
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                        {msg.content.trim().length > 0 && (
+                          <MarkdownContent content={msg.content} />
+                        )}
 
                         {msg.message_type === 'quiz_card' && msg.quiz_set_id && (
                           <div

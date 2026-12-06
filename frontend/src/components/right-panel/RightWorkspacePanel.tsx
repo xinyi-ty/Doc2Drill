@@ -18,6 +18,7 @@ import { useState } from 'react'
 import { MarkdownContent } from '@/components/common/MarkdownContent'
 import { DrillPanel } from '@/components/drill/DrillPanel'
 import {
+  useBatchDeleteDocuments,
   useConversationDetail,
   useDeleteDocument,
   useDocumentContent,
@@ -39,8 +40,12 @@ function MaterialsTabContent({ conversationId }: { conversationId: string | null
   const { data: detail, isLoading } = useConversationDetail(conversationId)
   const { data: settings } = useSettings()
   const deleteDoc = useDeleteDocument(conversationId)
+  const batchDeleteDocs = useBatchDeleteDocuments(conversationId)
   const replanModules = useReplanModules(conversationId)
   const { openDocumentTab, closeRightTab } = useWorkspaceStore()
+
+  const [isBatchMode, setIsBatchMode] = useState(false)
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([])
 
   if (!conversationId) {
     return (
@@ -98,12 +103,77 @@ function MaterialsTabContent({ conversationId }: { conversationId: string | null
         </div>
       )}
 
-      {/* 文件列表：点击在右侧新开预览标签 */}
+      {/* 文件列表：点击预览或批量勾选删除 */}
       <div>
-        <div className="mb-2.5 flex items-center justify-between">
+        <div className="mb-2.5 flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
-            已上传文件（点击预览）
+            {isBatchMode
+              ? `已选择 ${selectedDocIds.length} / ${detail.documents.length} 份`
+              : '已上传文件（点击预览）'}
           </h3>
+          {detail.documents.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              {isBatchMode ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedDocIds((prev) =>
+                        prev.length === detail.documents.length
+                          ? []
+                          : detail.documents.map((d) => d.id)
+                      )
+                    }
+                    className="rounded-full px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    {selectedDocIds.length === detail.documents.length
+                      ? '全不选'
+                      : '全选'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsBatchMode(false)
+                      setSelectedDocIds([])
+                    }}
+                    className="rounded-full px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedDocIds.length === 0 || batchDeleteDocs.isPending}
+                    onClick={() => {
+                      const idsToDelete = [...selectedDocIds]
+                      batchDeleteDocs.mutate(idsToDelete, {
+                        onSuccess: () => {
+                          idsToDelete.forEach((id) => closeRightTab(`doc:${id}`))
+                          setIsBatchMode(false)
+                          setSelectedDocIds([])
+                        },
+                      })
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full bg-[var(--status-error)] px-3 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+                  >
+                    {batchDeleteDocs.isPending
+                      ? '删除中...'
+                      : `删除所选 (${selectedDocIds.length})`}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsBatchMode(true)
+                    setSelectedDocIds([])
+                  }}
+                  className="rounded-full px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  批量管理
+                </button>
+              )}
+            </div>
+          )}
         </div>
         {detail.documents.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-[var(--border-strong)] px-4 py-6 text-center text-xs text-[var(--text-muted)]">
@@ -113,21 +183,49 @@ function MaterialsTabContent({ conversationId }: { conversationId: string | null
           <div className="space-y-1.5">
             {detail.documents.map((doc) => {
               const isRef = doc.doc_role === 'reference_bank'
+              const isChecked = selectedDocIds.includes(doc.id)
+              const handleRowClick = () => {
+                if (isBatchMode) {
+                  setSelectedDocIds((prev) =>
+                    prev.includes(doc.id)
+                      ? prev.filter((id) => id !== doc.id)
+                      : [...prev, doc.id]
+                  )
+                } else {
+                  openDocumentTab(doc.id, doc.filename)
+                }
+              }
+
               return (
                 <div
                   key={doc.id}
-                  onClick={() => openDocumentTab(doc.id, doc.filename)}
+                  onClick={handleRowClick}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault()
-                      openDocumentTab(doc.id, doc.filename)
+                      handleRowClick()
                     }
                   }}
-                  className="group flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs transition-colors hover:bg-[var(--bg-hover)]"
+                  className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs transition-colors ${
+                    isBatchMode && isChecked
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                  }`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
+                    {isBatchMode && (
+                      <span
+                        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+                          isChecked
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]'
+                            : 'border-[var(--border-strong)] bg-[var(--bg-canvas)]'
+                        }`}
+                      >
+                        {isChecked && <Check className="h-3 w-3" />}
+                      </span>
+                    )}
                     {isRef ? (
                       <BookMarked className="h-4 w-4 shrink-0 text-[var(--accent-ref)]" />
                     ) : (
@@ -146,21 +244,23 @@ function MaterialsTabContent({ conversationId }: { conversationId: string | null
                     <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
                       {doc.char_count.toLocaleString()} 字
                     </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        deleteDoc.mutate(doc.id, {
-                          onSuccess: () => closeRightTab(`doc:${doc.id}`),
-                        })
-                      }}
-                      disabled={deleteDoc.isPending}
-                      title="删除文件"
-                      aria-label={`删除 ${doc.filename}`}
-                      className="rounded-md p-1 text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100 hover:text-[var(--status-error)] disabled:opacity-40"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {!isBatchMode && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          deleteDoc.mutate(doc.id, {
+                            onSuccess: () => closeRightTab(`doc:${doc.id}`),
+                          })
+                        }}
+                        disabled={deleteDoc.isPending}
+                        title="删除文件"
+                        aria-label={`删除 ${doc.filename}`}
+                        className="rounded-md p-1 text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100 hover:text-[var(--status-error)] disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               )
