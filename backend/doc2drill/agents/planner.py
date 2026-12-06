@@ -1,6 +1,7 @@
 """Agent 1: Two-stage knowledge planning, reference profiling, QA retrieval, and routing."""
 
 import asyncio
+import hashlib
 import json
 import re
 import uuid
@@ -142,6 +143,106 @@ class ChatRouteDecision(BaseModel):
         return self
 
 
+_ANCHOR_ID_NORMALIZE_RE = re.compile(r"(\[图片\s+id=)img_[a-zA-Z0-9_]+")
+
+
+def _chunk_cache_key(heading_path: str, content_text: str) -> str:
+    """Compute a deterministic content hash for cross-conversation chunk summary reuse."""
+    normalized_text = _ANCHOR_ID_NORMALIZE_RE.sub(r"\1<img>", content_text)
+    payload = f"{heading_path or ''}\n{normalized_text}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+async def _summarize_chunks_with_cache(
+    pending_chunks: list[dict[str, Any]],
+    *,
+    max_conc: int,
+    usage_context: Optional[dict[str, Optional[str]]] = None,
+) -> dict[str, str]:
+    """Resolve chunk summaries via global artifact_cache first, then summarize cache misses."""
+    if not pending_chunks:
+        return {}
+
+    key_by_chunk_id: dict[str, str] = {}
+    unique_chunks_by_key: dict[str, dict[str, Any]] = {}
+    for ch in pending_chunks:
+        cid = str(ch["id"])
+        key = _chunk_cache_key(
+            str(ch.get("heading_path") or ""), str(ch.get("content_text") or "")
+        )
+        key_by_chunk_id[cid] = key
+        if key not in unique_chunks_by_key:
+            unique_chunks_by_key[key] = ch
+
+    keys = list(unique_chunks_by_key.keys())
+    placeholders = ",".join("?" for _ in keys)
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            f"""
+            SELECT content_sha256, value_text
+            FROM artifact_cache
+            WHERE cache_type = 'chunk_summary' AND content_sha256 IN ({placeholders})
+            """,
+            keys,
+        )
+        cached_by_key = {
+            str(r["content_sha256"]): str(r["value_text"])
+            for r in await cur.fetchall()
+            if str(r["value_text"] or "").strip()
+        }
+
+    missing_keys = [k for k in keys if k not in cached_by_key]
+    newly_generated: dict[str, str] = {}
+    if missing_keys:
+        sem = asyncio.Semaphore(max(1, max_conc))
+
+        async def _summarize_one(key: str) -> tuple[str, str]:
+            ch = unique_chunks_by_key[key]
+            async with sem:
+                system_prompt = (
+                    "你是文档知识提炼助手。请阅读以下学习资料切片，"
+                    "用 150 字以内提炼出核心概念、关键术语、公式或结论要点。"
+                )
+                user_prompt = (
+                    f"【文件】{ch['filename']}\n"
+                    f"【章节路径】{ch['heading_path'] or '正文'}\n\n"
+                    f"{ch['content_text']}"
+                )
+                res = await call_llm_structured(
+                    system_prompt,
+                    user_prompt,
+                    ChunkSummaryOutput,
+                    role="agent1",
+                    max_tokens=512,
+                    usage_context=usage_context,
+                )
+                return key, res.summary.strip()
+
+        pairs = await asyncio.gather(*[_summarize_one(k) for k in missing_keys])
+        newly_generated = dict(pairs)
+        cached_by_key.update(newly_generated)
+
+        now = utc_now_iso()
+        async with get_connection() as conn:
+            for key, summary in newly_generated.items():
+                await conn.execute(
+                    """
+                    INSERT INTO artifact_cache (cache_type, content_sha256, value_text, created_at, updated_at)
+                    VALUES ('chunk_summary', ?, ?, ?, ?)
+                    ON CONFLICT(cache_type, content_sha256)
+                    DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at
+                    """,
+                    (key, summary, now, now),
+                )
+            await conn.commit()
+
+    return {
+        cid: cached_by_key[key]
+        for cid, key in key_by_chunk_id.items()
+        if key in cached_by_key
+    }
+
+
 async def summarize_pending_chunks_for_conversation(conversation_id: str) -> None:
     """Stage 1 (Map): concurrently summarize all un-summarized study chunks across documents."""
     async with get_connection() as conn:
@@ -163,34 +264,15 @@ async def summarize_pending_chunks_for_conversation(conversation_id: str) -> Non
         return
 
     max_conc = get_project_config().documents.max_concurrent_summaries
-    sem = asyncio.Semaphore(max(1, max_conc))
-
-    async def _summarize_one(chunk: dict[str, Any]) -> tuple[str, str, str]:
-        async with sem:
-            system_prompt = (
-                "你是文档知识提炼助手。请阅读以下学习资料切片，"
-                "用 150 字以内提炼出核心概念、关键术语、公式或结论要点。"
-            )
-            user_prompt = (
-                f"【文件】{chunk['filename']}\n"
-                f"【章节路径】{chunk['heading_path'] or '正文'}\n\n"
-                f"{chunk['content_text']}"
-            )
-            res = await call_llm_structured(
-                system_prompt,
-                user_prompt,
-                ChunkSummaryOutput,
-                role="agent1",
-                max_tokens=512,
-                usage_context={"conversation_id": conversation_id},
-            )
-            return chunk["id"], chunk["document_id"], res.summary
-
-    results = await asyncio.gather(*[_summarize_one(c) for c in pending_chunks])
-    touched_doc_ids = list(dict.fromkeys(doc_id for _, doc_id, _ in results))
+    summaries_by_id = await _summarize_chunks_with_cache(
+        pending_chunks,
+        max_conc=max_conc,
+        usage_context={"conversation_id": conversation_id},
+    )
+    touched_doc_ids = list(dict.fromkeys(str(c["document_id"]) for c in pending_chunks))
 
     async with get_connection() as conn:
-        for chunk_id, _, summary in results:
+        for chunk_id, summary in summaries_by_id.items():
             await conn.execute(
                 "UPDATE document_chunks SET chunk_summary = ? WHERE id = ?",
                 (summary, chunk_id),
@@ -227,35 +309,28 @@ async def summarize_document_chunks(document_id: str, filename: str) -> None:
     if not chunks:
         return
 
-    sem = asyncio.Semaphore(3)
-
-    async def _summarize_one(chunk: dict[str, Any]) -> tuple[str, str]:
-        if chunk["chunk_summary"]:
-            return chunk["id"], chunk["chunk_summary"]
-        async with sem:
-            system_prompt = (
-                "你是文档知识提炼助手。请阅读以下学习资料切片，"
-                "用 150 字以内提炼出核心概念、关键术语、公式或结论要点。"
-            )
-            user_prompt = (
-                f"【文件】{filename}\n"
-                f"【章节路径】{chunk['heading_path'] or '正文'}\n\n"
-                f"{chunk['content_text']}"
-            )
-            res = await call_llm_structured(
-                system_prompt, user_prompt, ChunkSummaryOutput, role="agent1", max_tokens=512
-            )
-            return chunk["id"], res.summary
-
-    results = await asyncio.gather(*[_summarize_one(c) for c in chunks])
-    doc_summary = "\n".join(f"- {summary}" for _, summary in results)
+    pending = [
+        {**c, "filename": filename}
+        for c in chunks
+        if not str(c.get("chunk_summary") or "").strip()
+    ]
+    new_summaries = await _summarize_chunks_with_cache(pending, max_conc=3)
+    merged = [
+        (
+            str(c["id"]),
+            new_summaries.get(str(c["id"]), str(c.get("chunk_summary") or "")),
+        )
+        for c in chunks
+    ]
+    doc_summary = "\n".join(f"- {summary}" for _, summary in merged if summary)
 
     async with get_connection() as conn:
-        for chunk_id, summary in results:
-            await conn.execute(
-                "UPDATE document_chunks SET chunk_summary = ? WHERE id = ?",
-                (summary, chunk_id),
-            )
+        for chunk_id, summary in merged:
+            if summary:
+                await conn.execute(
+                    "UPDATE document_chunks SET chunk_summary = ? WHERE id = ?",
+                    (summary, chunk_id),
+                )
         await conn.execute(
             "UPDATE documents SET doc_summary = ? WHERE id = ?",
             (doc_summary, document_id),

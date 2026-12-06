@@ -302,10 +302,11 @@ async def upload_document(
     filename: Optional[str] = Form(None),
     content: Optional[str] = Form(None),
     doc_role: str = Form("study_material"),
+    skip_planning: bool = Form(False),
 ) -> dict:
-    """Upload one or more documents (PDF/DOCX/PPTX/MD/TXT) and update modules or reference profile."""
+    """Upload one or more documents (PDF/DOCX/PPTX/MD/TXT) and schedule async OCR/planning."""
     try:
-        await _ensure_conversation_exists(conversation_id)
+        conv_row = await _ensure_conversation_exists(conversation_id)
         if doc_role not in ("study_material", "reference_bank"):
             raise InvalidInputError("doc_role 必须为 study_material 或 reference_bank")
         await get_llm_config("agent1")
@@ -325,7 +326,7 @@ async def upload_document(
                     raise InvalidInputError(f"仅支持上传 {allowed_str} 格式的资料")
                 raw_bytes = await item.read()
                 parsed = await asyncio.to_thread(
-                    parse_document_with_images, raw_name, raw_bytes
+                    parse_document_with_images, raw_name, raw_bytes, run_ocr=False
                 )
                 if not parsed.text:
                     raise InvalidInputError(f"文件 {raw_name} 未提取到有效文本内容")
@@ -368,8 +369,8 @@ async def upload_document(
                     await conn.execute(
                         """
                         INSERT INTO document_images
-                        (id, document_id, conversation_id, image_index, mime_type, width, height, ocr_text, context_hint, image_bytes, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (id, document_id, conversation_id, image_index, mime_type, width, height, ocr_text, ocr_status, context_hint, image_bytes, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             img.image_id,
@@ -380,6 +381,7 @@ async def upload_document(
                             img.width,
                             img.height,
                             img.ocr_text,
+                            "pending",
                             img.context_hint,
                             img.image_bytes,
                             now,
@@ -417,11 +419,17 @@ async def upload_document(
             )
             await conn.commit()
 
-        await spawn_planning(
-            conversation_id,
-            plan_study=(doc_role == "study_material"),
-            plan_ref=(doc_role == "reference_bank"),
-        )
+        if not skip_planning:
+            await spawn_planning(
+                conversation_id,
+                plan_study=(doc_role == "study_material"),
+                plan_ref=(doc_role == "reference_bank"),
+            )
+            current_planning_status = "planning"
+            current_planning_error = None
+        else:
+            current_planning_status = str(conv_row.get("planning_status") or "idle")
+            current_planning_error = conv_row.get("planning_error")
 
         docs, total_chars, modules, ref_profile = await _load_modules_and_docs(
             conversation_id
@@ -431,8 +439,8 @@ async def upload_document(
             "total_char_count": total_chars,
             "modules": [m.model_dump() for m in modules],
             "reference_profile": ref_profile.model_dump() if ref_profile else None,
-            "planning_status": "planning",
-            "planning_error": None,
+            "planning_status": current_planning_status,
+            "planning_error": current_planning_error,
         }
     except HTTPException:
         raise

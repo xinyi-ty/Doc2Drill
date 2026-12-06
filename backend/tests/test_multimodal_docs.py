@@ -1,11 +1,14 @@
 """Tests for multi-format image extraction, local OCR, on-demand vision caching, and cascade cleanup."""
 
+import asyncio
 import base64
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import cv2
 import docx
+import numpy as np
 import pymupdf
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -14,10 +17,25 @@ from pptx import Presentation
 from pptx.util import Inches
 
 from api.main import app
-from doc2drill.agents.planner import ChatRouteDecision
+from api.planning_service import _planning_tasks
+from doc2drill.agents.planner import (
+    ChatRouteDecision,
+    ChunkSummaryOutput,
+    ModulePlanOutput,
+    PlannedModule,
+)
 from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.parsers import extract_image_ids_from_text, parse_document_with_images
-from doc2drill.vision import enrich_text_with_vision_descriptions
+from doc2drill.exceptions import InvalidInputError
+from doc2drill.parsers import (
+    _has_potential_text_strokes,
+    _safe_shape_type,
+    extract_image_ids_from_text,
+    parse_document_with_images,
+)
+from doc2drill.vision import (
+    enrich_text_with_vision_descriptions,
+    process_pending_document_images,
+)
 
 
 def _make_png(width: int, height: int, *, color: tuple[int, int, int] = (255, 255, 255), stripe: bool = False) -> bytes:
@@ -270,3 +288,204 @@ async def test_chat_qa_shares_vision_cache_and_accepts_uploaded_images(
                 json={"message": "看图", "images": ["not-a-data-url"]},
             )
             assert bad_resp.status_code in (400, 422)
+
+
+def test_cv_prefilter_and_pptx_pseudo_background_filter() -> None:
+    """Verify fast CV filter skips gradients/soft decor across formats and PPTX skips full-slide backgrounds."""
+    grad = np.tile(np.linspace(20, 220, 400, dtype=np.uint8), (240, 1))
+    grad_bgr = cv2.merge([grad, np.flipud(grad), np.full_like(grad, 180)])
+    grad_bytes = cv2.imencode(".png", grad_bgr)[1].tobytes()
+    assert _has_potential_text_strokes(grad_bytes) is False
+
+    text_diagram = _make_text_png("TCP State Machine")
+    assert _has_potential_text_strokes(text_diagram) is True
+
+    # PDF with gradient decorative image should skip it without OCR
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=500, height=500)
+    page.insert_text((40, 50), "Pure Text Page", fontsize=14)
+    page.insert_image(pymupdf.Rect(40, 80, 440, 320), stream=grad_bytes)
+    pdf_res = parse_document_with_images("decor.pdf", pdf.tobytes(), run_ocr=False)
+    assert len(pdf_res.images) == 0
+
+    # PPTX with full-slide pseudo-background picture + >=30 chars text skips the background
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    slide.shapes.title.text = "分页机制"
+    slide.shapes.add_picture(
+        BytesIO(text_diagram),
+        Inches(0),
+        Inches(0),
+        width=prs.slide_width,
+        height=prs.slide_height,
+    )
+    tx = slide.shapes.add_textbox(Inches(1), Inches(1.5), Inches(6), Inches(2))
+    tx.text_frame.text = "页表用于建立逻辑页号到物理帧号之间的地址映射关系，支持按需调页。"
+    pptx_buf = BytesIO()
+    prs.save(pptx_buf)
+    pptx_res = parse_document_with_images("bg.pptx", pptx_buf.getvalue(), run_ocr=False)
+    assert len(pptx_res.images) == 0
+
+
+@pytest.mark.asyncio
+async def test_deferred_background_ocr_multi_pptx_and_all_formats_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fast 200 upload (no sync OCR), background OCR across 5 PPTX + PDF/DOCX, empty-OCR discard, and artifact_cache reuse."""
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-key")
+    monkeypatch.setenv("LLM_DEFAULT_MODEL", "deepseek-flash")
+    set_db_path(tmp_path / "deferred_ocr.db")
+    await init_db()
+
+    def _build_pptx(label: str, img_bytes: bytes) -> bytes:
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[5])
+        slide.shapes.title.text = label
+        slide.shapes.add_picture(BytesIO(img_bytes), Inches(1), Inches(1.5), width=Inches(3), height=Inches(2))
+        buf = BytesIO()
+        prs.save(buf)
+        return buf.getvalue()
+
+    def _build_docx(img_bytes: bytes) -> bytes:
+        d = docx.Document()
+        d.add_heading("系统结构", level=1)
+        d.add_picture(BytesIO(img_bytes), width=docx.shared.Inches(2))
+        buf = BytesIO()
+        d.save(buf)
+        return buf.getvalue()
+
+    def _build_pdf(img_bytes: bytes) -> bytes:
+        p = pymupdf.open()
+        pg = p.new_page(width=500, height=500)
+        pg.insert_text((30, 40), "PDF正文", fontsize=14)
+        pg.insert_image(pymupdf.Rect(40, 80, 360, 200), stream=img_bytes)
+        return p.tobytes()
+
+    img_text_1 = _make_text_png("Slide Diagram 1")
+    img_no_text = _make_png(220, 140, stripe=True)
+
+    ocr_calls = 0
+
+    def _fake_ocr(raw_b: bytes) -> str:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        if raw_b == img_text_1:
+            return "Pipeline Stage A -> Stage B"
+        return ""
+
+    async def _fake_planner(system_prompt: str, user_prompt: str, schema_model, **kwargs):
+        if schema_model is ChunkSummaryOutput:
+            return ChunkSummaryOutput(summary="切片摘要")
+        return ModulePlanOutput(
+            modules=[PlannedModule(title="全量模块", summary="汇总", source_chunk_ids=[])]
+        )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        conv1 = (await ac.post("/api/conversations", json={"title": "多文件"})).json()["id"]
+
+        with (
+            patch("doc2drill.vision.extract_text_from_image", side_effect=_fake_ocr),
+            patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_planner),
+        ):
+            # Upload 5 PPTX sequentially with skip_planning on 0..3, plus 1 DOCX & 1 PDF
+            files_seq = [
+                (f"deck_{i}.pptx", _build_pptx(f"Deck {i}", img_text_1 if i % 2 == 0 else img_no_text), "true")
+                for i in range(5)
+            ]
+            files_seq.append(("notes.docx", _build_docx(img_text_1), "true"))
+            files_seq.append(("ref.pdf", _build_pdf(img_no_text), "false"))
+
+            for fname, fbytes, skip in files_seq:
+                res = await ac.post(
+                    f"/api/conversations/{conv1}/documents",
+                    files=[("files", (fname, fbytes, "application/octet-stream"))],
+                    data={"doc_role": "study_material", "skip_planning": skip},
+                )
+                assert res.status_code == 200
+
+            # Upload endpoint itself ran 0 OCR calls!
+            assert ocr_calls == 0
+
+            if _planning_tasks:
+                await asyncio.gather(*list(_planning_tasks))
+
+            # Unique image streams across all 7 files: img_text_1, img_no_text (PPTX), and PyMuPDF-reencoded img_no_text (PDF)
+            assert ocr_calls == 3
+
+            async with get_connection() as conn:
+                # Empty-OCR images were dropped; remaining images are all 'done' with non-empty text
+                rem_rows = await (
+                    await conn.execute(
+                        "SELECT ocr_status, ocr_text FROM document_images WHERE conversation_id = ?",
+                        (conv1,),
+                    )
+                ).fetchall()
+                assert len(rem_rows) == 4  # deck_0, deck_2, deck_4, notes.docx
+                assert all(r["ocr_status"] == "done" and "Pipeline Stage" in r["ocr_text"] for r in rem_rows)
+
+                # Empty-OCR image anchors were stripped from documents & chunks
+                d_row = await (
+                    await conn.execute(
+                        "SELECT content_text FROM documents WHERE conversation_id = ? AND filename = 'deck_1.pptx'",
+                        (conv1,),
+                    )
+                ).fetchone()
+                assert "[图片 id=" not in d_row["content_text"]
+
+                # Text-bearing image anchors were enriched with OCR text in document & chunk
+                d0_row = await (
+                    await conn.execute(
+                        "SELECT content_text FROM documents WHERE conversation_id = ? AND filename = 'deck_0.pptx'",
+                        (conv1,),
+                    )
+                ).fetchone()
+                assert "图内OCR文字=Pipeline Stage A -> Stage B" in d0_row["content_text"]
+
+            # Upload same PPTX into a second conversation -> artifact_cache reuses OCR with 0 new OCR calls!
+            conv2 = (await ac.post("/api/conversations", json={"title": "复用"})).json()["id"]
+            res2 = await ac.post(
+                f"/api/conversations/{conv2}/documents",
+                files=[("files", ("again.pptx", _build_pptx("Again", img_text_1), "false"))],
+                data={"doc_role": "study_material"},
+            )
+            assert res2.status_code == 200
+            if _planning_tasks:
+                await asyncio.gather(*list(_planning_tasks))
+            assert ocr_calls == 3
+            await process_pending_document_images(conv2)
+            assert ocr_calls == 3
+
+
+def test_pptx_resilient_against_linked_images_not_implemented_and_ole2() -> None:
+    """Verify PPTX parser skips externally linked pictures (no r:embed), handles NotImplementedError shape_type, and detects OLE2 .ppt."""
+    class _WeirdShape:
+        @property
+        def shape_type(self):
+            raise NotImplementedError("unsupported shape")
+
+    assert _safe_shape_type(_WeirdShape()) is None
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    slide.shapes.title.text = "Linear Regression"
+    valid_img = _make_text_png("Gradient Descent")
+    slide.shapes.add_picture(BytesIO(valid_img), Inches(1), Inches(1.5), width=Inches(3), height=Inches(2))
+    linked_pic = slide.shapes.add_picture(BytesIO(valid_img), Inches(4.5), Inches(1.5), width=Inches(3), height=Inches(2))
+    # Simulate an externally linked image where blip_rId is None -> Picture.image raises ValueError("no embedded image")
+    blip = linked_pic._pic.blipFill.blip
+    for attr in list(blip.attrib.keys()):
+        if attr.endswith("embed"):
+            del blip.attrib[attr]
+
+    buf = BytesIO()
+    prs.save(buf)
+    res = parse_document_with_images("lecture.pptx", buf.getvalue(), run_ocr=False)
+    assert "Linear Regression" in res.text
+    assert len(res.images) == 1
+
+    # Legacy binary .ppt / encrypted OLE2 file disguised as .pptx returns clear InvalidInputError
+    with pytest.raises(InvalidInputError) as exc_info:
+        parse_document_with_images("old.pptx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64)
+    assert "加密" in str(exc_info.value) or ".ppt" in str(exc_info.value)

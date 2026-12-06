@@ -117,8 +117,11 @@ def _build_targeted_review_text(
     if not selected_ids:
         return fallback_module_text
 
+    chunk_order = {str(c["id"]): idx for idx, c in enumerate(mod_chunks)}
+    ordered_ids = sorted(selected_ids, key=lambda cid: chunk_order.get(cid, 10**9))
+
     blocks: list[str] = []
-    for cid in selected_ids:
+    for cid in ordered_ids:
         c = chunks_by_id[cid]
         label = chunk_id_to_label.get(cid, cid[:8])
         blocks.append(

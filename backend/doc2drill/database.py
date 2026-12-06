@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS document_images (
     width INTEGER NOT NULL DEFAULT 0,
     height INTEGER NOT NULL DEFAULT 0,
     ocr_text TEXT NOT NULL DEFAULT '',
+    ocr_status TEXT NOT NULL DEFAULT 'done',
     context_hint TEXT NOT NULL DEFAULT '',
     vision_description TEXT NOT NULL DEFAULT '',
     image_bytes BLOB NOT NULL,
@@ -258,6 +259,15 @@ CREATE TABLE IF NOT EXISTS llm_usage_logs (
     latency_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS artifact_cache (
+    cache_type TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    value_text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cache_type, content_sha256)
+);
 """
 
 
@@ -296,6 +306,9 @@ async def init_db() -> None:
             "knowledge_modules",
             "source_chunk_ids",
             "TEXT NOT NULL DEFAULT '[]'",
+        )
+        await _ensure_column(
+            conn, "document_images", "ocr_status", "TEXT NOT NULL DEFAULT 'done'"
         )
         await _ensure_column(
             conn, "quiz_sets", "completed_batches", "INTEGER NOT NULL DEFAULT 0"

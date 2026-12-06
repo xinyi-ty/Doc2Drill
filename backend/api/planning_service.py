@@ -11,6 +11,7 @@ from doc2drill.agents.planner import (
     summarize_pending_chunks_for_conversation,
 )
 from doc2drill.database import get_connection, utc_now_iso
+from doc2drill.vision import process_pending_document_images
 
 _planning_tasks: set[asyncio.Task[None]] = set()
 _conv_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -40,6 +41,10 @@ async def _run_background_planning(
             return
 
         try:
+            await process_pending_document_images(conversation_id)
+            if not await _is_version_current(conversation_id, target_version):
+                return
+
             if plan_study:
                 await summarize_pending_chunks_for_conversation(conversation_id)
                 if not await _is_version_current(conversation_id, target_version):

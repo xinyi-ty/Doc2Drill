@@ -333,7 +333,12 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
 
   const handleSend = async () => {
     const text = input.trim()
-    if ((!text && pendingImages.length === 0) || sendMessage.isPending || isCreatingPending) {
+    if (
+      (!text && pendingImages.length === 0) ||
+      isPlanning ||
+      sendMessage.isPending ||
+      isCreatingPending
+    ) {
       return
     }
     const imagesToSend = pendingImages.map((img) => img.dataUrl)
@@ -349,7 +354,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   }
 
   const uploadSelectedFiles = async (selected: File[], docRole: DocumentRole) => {
-    if (selected.length === 0 || uploadDocs.isPending || isCreatingPending) return
+    if (selected.length === 0 || isPlanning || uploadDocs.isPending || isCreatingPending) return
     const firstTitle =
       selected[0].name.replace(/\.[^.]+$/, '').slice(0, 24) || '新对话'
     const targetId = await ensureConversationId(firstTitle)
@@ -396,6 +401,9 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     e.preventDefault()
     dragCounterRef.current = 0
     setIsDragOver(false)
+    if (isPlanning || uploadDocs.isPending || isCreatingPending) {
+      return
+    }
 
     const dropped = Array.from(e.dataTransfer.files ?? []).filter(isSupportedFile)
     if (dropped.length === 0) {
@@ -424,10 +432,11 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     (detail?.quiz_sets ?? []).map((qs) => [qs.id, qs])
   )
 
+  const isPlanning = detail?.conversation.planning_status === 'planning'
   const hasComposerContent =
     input.trim().length > 0 || pendingImages.length > 0
   const isBusy =
-    uploadDocs.isPending || sendMessage.isPending || isCreatingPending
+    isPlanning || uploadDocs.isPending || sendMessage.isPending || isCreatingPending
 
   const composerCard = (
     <div className="mx-auto w-full max-w-3xl rounded-[24px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 pt-2.5 pb-2 shadow-[0_2px_16px_rgba(0,0,0,0.045)]">
@@ -498,7 +507,11 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             handleSend()
           }
         }}
-        placeholder="提问资料内容、粘贴图片，或让 Agent 出题..."
+        placeholder={
+          isPlanning
+            ? '正在后台解析与规划资料，完成后即可提问或出题...'
+            : '提问资料内容、粘贴图片，或让 Agent 出题...'
+        }
         className="max-h-[140px] min-h-[26px] w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
       />
 
@@ -507,30 +520,42 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           <button
             type="button"
             onClick={() => studyFileInputRef.current?.click()}
-            disabled={uploadDocs.isPending || isCreatingPending}
-            title="上传学习资料（支持 PDF / DOCX / PPTX / MD / TXT 多选）"
+            disabled={isPlanning || uploadDocs.isPending || isCreatingPending}
+            title={
+              isPlanning
+                ? '正在后台规划资料，完成后可继续上传'
+                : '上传学习资料（支持 PDF / DOCX / PPTX / MD / TXT 多选）'
+            }
             aria-label="上传学习资料"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Plus className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={() => refFileInputRef.current?.click()}
-            disabled={uploadDocs.isPending || isCreatingPending}
-            title="上传参考题库（历史真题/课后题，用于对齐出题风格并查重避雷）"
+            disabled={isPlanning || uploadDocs.isPending || isCreatingPending}
+            title={
+              isPlanning
+                ? '正在后台规划资料，完成后可继续上传'
+                : '上传参考题库（历史真题/课后题，用于对齐出题风格并查重避雷）'
+            }
             aria-label="上传参考题库"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-ref)] disabled:opacity-40"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-ref)] disabled:cursor-not-allowed disabled:opacity-40"
           >
             <BookMarked className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={() => chatImageInputRef.current?.click()}
-            disabled={sendMessage.isPending || isCreatingPending}
-            title="上传图片提问（支持 PNG / JPG / WEBP，也可直接 Ctrl+V 粘贴截图）"
+            disabled={isPlanning || sendMessage.isPending || isCreatingPending}
+            title={
+              isPlanning
+                ? '正在后台规划资料，完成后可继续提问'
+                : '上传图片提问（支持 PNG / JPG / WEBP，也可直接 Ctrl+V 粘贴截图）'
+            }
             aria-label="上传图片提问"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
           >
             <ImagePlus className="h-4 w-4" />
           </button>
@@ -550,8 +575,8 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             onClick={handleSend}
             disabled={!hasComposerContent || isBusy}
             aria-label="发送消息"
-            title="发送 (Enter)"
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+            title={isPlanning ? '正在后台规划资料，请稍候...' : '发送 (Enter)'}
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed ${
               hasComposerContent && !isBusy
                 ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)]'
                 : 'bg-[var(--bg-active)] text-[var(--text-muted)]'

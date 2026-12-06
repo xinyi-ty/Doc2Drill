@@ -41,17 +41,43 @@ export const conversationsApi = {
       )
     ).data,
   uploadFiles: async (id: string, files: File[], docRole: DocumentRole) => {
-    const form = new FormData()
-    files.forEach((f) => form.append('files', f))
-    form.append('doc_role', docRole)
-    return (
-      await apiClient.post<{
-        documents: DocumentItem[]
-        total_char_count: number
-        modules: KnowledgeModule[]
-        reference_profile: ReferenceProfile | null
-      }>(`/conversations/${id}/documents`, form)
-    ).data
+    let latestData: {
+      documents: DocumentItem[]
+      total_char_count: number
+      modules: KnowledgeModule[]
+      reference_profile: ReferenceProfile | null
+    } | null = null
+    let uploadedCount = 0
+
+    for (let idx = 0; idx < files.length; idx += 1) {
+      const file = files[idx]
+      const isLast = idx === files.length - 1
+      const form = new FormData()
+      form.append('files', file)
+      form.append('doc_role', docRole)
+      form.append('skip_planning', isLast ? 'false' : 'true')
+      try {
+        latestData = (
+          await apiClient.post<{
+            documents: DocumentItem[]
+            total_char_count: number
+            modules: KnowledgeModule[]
+            reference_profile: ReferenceProfile | null
+          }>(`/conversations/${id}/documents`, form)
+        ).data
+        uploadedCount += 1
+      } catch (err) {
+        if (uploadedCount > 0) {
+          await conversationsApi.replan(id).catch(() => undefined)
+        }
+        throw err
+      }
+    }
+
+    if (!latestData) {
+      throw new Error('请选择至少一个文件')
+    }
+    return latestData
   },
   deleteDocument: async (conversationId: string, docId: string) =>
     (

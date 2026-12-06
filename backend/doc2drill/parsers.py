@@ -8,21 +8,26 @@ from functools import lru_cache
 from io import BytesIO
 from typing import Any, Callable, Iterator, Optional
 
+import cv2
 import docx
+import numpy as np
 import pymupdf
 from loguru import logger
 from PIL import Image
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.shapes.picture import Picture
 from rapidocr_onnxruntime import RapidOCR
 
 from doc2drill.exceptions import InvalidInputError
 
 HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
 IMAGE_ANCHOR_RE = re.compile(r"\[图片\s+id=(img_[a-zA-Z0-9_]+)(?:\s*\|[^\]]*)?\]")
+MEANINGFUL_TEXT_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 
 MIN_IMAGE_EDGE_PX = 80
 MIN_IMAGE_AREA_PX = 10_000
+OCR_MAX_LONG_EDGE_PX = 1280
 MAX_OCR_ANCHOR_CHARS = 600
 MAX_OCR_STORE_CHARS = 2000
 
@@ -70,10 +75,108 @@ def _get_ocr_engine() -> RapidOCR:
     return RapidOCR()
 
 
-def extract_text_from_image(image_bytes: bytes) -> str:
-    """Run lightweight local OCR on an image and return normalized text."""
+def has_meaningful_ocr_text(text: str) -> bool:
+    """Return True when OCR output contains at least one alphanumeric or CJK character."""
+    return bool(MEANINGFUL_TEXT_RE.search(text or ""))
+
+
+def _has_potential_text_strokes(img_bytes: bytes) -> bool:
+    """Fast ~5ms CV pre-filter rejecting flat gradients and soft blurred backgrounds without text."""
     try:
-        result, _ = _get_ocr_engine()(image_bytes)
+        arr = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if arr is None or arr.size == 0:
+            return False
+        h, w = arr.shape[:2]
+        scale = min(1.0, 480.0 / max(h, w))
+        if scale < 1.0:
+            arr = cv2.resize(
+                arr,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        sh, sw = arr.shape[:2]
+        lap_var = float(cv2.Laplacian(arr, cv2.CV_64F).var())
+        if lap_var < 20.0:
+            return False
+        edges = (cv2.Canny(arr, 80, 180) > 0).astype(np.float32)
+        max_cell_edge = 0.0
+        for row in range(4):
+            y0, y1 = (row * sh) // 4, ((row + 1) * sh) // 4
+            if y1 <= y0:
+                continue
+            for col in range(4):
+                x0, x1 = (col * sw) // 4, ((col + 1) * sw) // 4
+                if x1 > x0:
+                    cell_density = float(edges[y0:y1, x0:x1].mean())
+                    if cell_density > max_cell_edge:
+                        max_cell_edge = cell_density
+        return max_cell_edge >= 0.006
+    except Exception as exc:
+        logger.debug(f"CV text-stroke prefilter skipped due to error: {exc}")
+        return True
+
+
+def _resize_for_ocr(image_bytes: bytes) -> bytes:
+    """Downscale oversized images to OCR_MAX_LONG_EDGE_PX for faster CPU OCR."""
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            w, h = img.size
+            if max(w, h) <= OCR_MAX_LONG_EDGE_PX:
+                return image_bytes
+            resized = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+            resized.thumbnail(
+                (OCR_MAX_LONG_EDGE_PX, OCR_MAX_LONG_EDGE_PX),
+                Image.Resampling.LANCZOS,
+            )
+            out = BytesIO()
+            resized.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:
+        return image_bytes
+
+
+def format_image_anchor(image_id: str, context_hint: str, ocr_text: str = "") -> str:
+    """Build standardized markdown anchor placeholder for an extracted document image."""
+    safe_hint = context_hint.replace("|", " ").replace("]", ")").strip() or "正文"
+    cleaned_ocr = (ocr_text or "").strip()
+    if cleaned_ocr:
+        ocr_preview = cleaned_ocr[:MAX_OCR_ANCHOR_CHARS].replace("]", ")")
+        if len(cleaned_ocr) > MAX_OCR_ANCHOR_CHARS:
+            ocr_preview += "..."
+        return f"[图片 id={image_id} | 位置={safe_hint} | 图内OCR文字={ocr_preview}]"
+    return f"[图片 id={image_id} | 位置={safe_hint}]"
+
+
+def update_document_image_anchors(
+    content_text: str,
+    ocr_by_image_id: dict[str, Optional[str]],
+    hints_by_image_id: Optional[dict[str, str]] = None,
+) -> str:
+    """Update anchors with background OCR results or remove empty-OCR image placeholders."""
+    hints = hints_by_image_id or {}
+
+    def _replace_match(match: re.Match[str]) -> str:
+        img_id = match.group(1)
+        if img_id not in ocr_by_image_id:
+            return match.group(0)
+        ocr_val = ocr_by_image_id[img_id]
+        if ocr_val is None or not has_meaningful_ocr_text(ocr_val):
+            return ""
+        hint = hints.get(img_id, "")
+        if not hint:
+            pos_m = re.search(r"位置=([^|\]]+)", match.group(0))
+            hint = pos_m.group(1).strip() if pos_m else "正文"
+        return format_image_anchor(img_id, hint, ocr_val)
+
+    updated = IMAGE_ANCHOR_RE.sub(_replace_match, content_text)
+    return _normalize_text(updated)
+
+
+def extract_text_from_image(image_bytes: bytes) -> str:
+    """Run lightweight local OCR on a downscaled image copy and return normalized text."""
+    try:
+        ocr_input = _resize_for_ocr(image_bytes)
+        result, _ = _get_ocr_engine()(ocr_input)
     except Exception as exc:
         logger.warning(f"RapidOCR failed on extracted image: {exc}")
         return ""
@@ -135,9 +238,10 @@ def _register_extracted_image(
     context_hint: str,
     images: list[ExtractedImage],
     seen_hashes: set[str],
+    run_ocr: bool,
     ocr_fn: Callable[[bytes], str],
 ) -> Optional[str]:
-    """Filter, deduplicate, OCR, and register an embedded image, returning its markdown anchor."""
+    """Filter, deduplicate, optionally OCR, and register an embedded image."""
     normalized = _normalize_and_filter_image(raw_img_bytes)
     if normalized is None:
         return None
@@ -147,7 +251,15 @@ def _register_extracted_image(
         return None
     seen_hashes.add(digest)
 
-    ocr_text = (ocr_fn(norm_bytes) or "").strip()[:MAX_OCR_STORE_CHARS]
+    if not _has_potential_text_strokes(norm_bytes):
+        return None
+
+    ocr_text = ""
+    if run_ocr:
+        ocr_text = (ocr_fn(norm_bytes) or "").strip()[:MAX_OCR_STORE_CHARS]
+        if not has_meaningful_ocr_text(ocr_text):
+            return None
+
     image_id = f"img_{uuid.uuid4().hex[:10]}"
     images.append(
         ExtractedImage(
@@ -161,13 +273,7 @@ def _register_extracted_image(
             image_bytes=norm_bytes,
         )
     )
-    safe_hint = context_hint.replace("|", " ").replace("]", ")").strip() or "正文"
-    if ocr_text:
-        ocr_preview = ocr_text[:MAX_OCR_ANCHOR_CHARS].replace("]", ")")
-        if len(ocr_text) > MAX_OCR_ANCHOR_CHARS:
-            ocr_preview += "..."
-        return f"[图片 id={image_id} | 位置={safe_hint} | 图内OCR文字={ocr_preview}]"
-    return f"[图片 id={image_id} | 位置={safe_hint}]"
+    return format_image_anchor(image_id, context_hint, ocr_text)
 
 
 def _normalize_text(text: str) -> str:
@@ -187,7 +293,7 @@ def _normalize_text(text: str) -> str:
 
 
 def _parse_pdf_with_images(
-    raw_bytes: bytes, ocr_fn: Callable[[bytes], str]
+    raw_bytes: bytes, *, run_ocr: bool, ocr_fn: Callable[[bytes], str]
 ) -> ParsedDocumentResult:
     parts: list[str] = []
     images: list[ExtractedImage] = []
@@ -212,6 +318,7 @@ def _parse_pdf_with_images(
                     context_hint=f"Page {page_idx}",
                     images=images,
                     seen_hashes=seen_hashes,
+                    run_ocr=run_ocr,
                     ocr_fn=ocr_fn,
                 )
                 if anchor:
@@ -231,6 +338,7 @@ def _extract_docx_element_anchors(
     context_hint: str,
     images: list[ExtractedImage],
     seen_hashes: set[str],
+    run_ocr: bool,
     ocr_fn: Callable[[bytes], str],
 ) -> list[str]:
     anchors: list[str] = []
@@ -242,8 +350,11 @@ def _extract_docx_element_anchors(
         r_id = blip.get(f"{{{DOCX_NS['r']}}}embed")
         if not r_id:
             continue
-        rel_part = related_parts.get(r_id)
-        blob = getattr(rel_part, "blob", None) if rel_part is not None else None
+        try:
+            rel_part = related_parts.get(r_id)
+            blob = getattr(rel_part, "blob", None) if rel_part is not None else None
+        except Exception:
+            continue
         if not blob:
             continue
         anchor = _register_extracted_image(
@@ -251,6 +362,7 @@ def _extract_docx_element_anchors(
             context_hint=context_hint,
             images=images,
             seen_hashes=seen_hashes,
+            run_ocr=run_ocr,
             ocr_fn=ocr_fn,
         )
         if anchor:
@@ -259,7 +371,7 @@ def _extract_docx_element_anchors(
 
 
 def _parse_docx_with_images(
-    raw_bytes: bytes, ocr_fn: Callable[[bytes], str]
+    raw_bytes: bytes, *, run_ocr: bool, ocr_fn: Callable[[bytes], str]
 ) -> ParsedDocumentResult:
     document = docx.Document(BytesIO(raw_bytes))
     parts: list[str] = []
@@ -288,6 +400,7 @@ def _parse_docx_with_images(
             context_hint=current_heading,
             images=images,
             seen_hashes=seen_hashes,
+            run_ocr=run_ocr,
             ocr_fn=ocr_fn,
         )
         parts.extend(anchors)
@@ -308,6 +421,7 @@ def _parse_docx_with_images(
                         context_hint=f"{current_heading} 表格",
                         images=images,
                         seen_hashes=seen_hashes,
+                        run_ocr=run_ocr,
                         ocr_fn=ocr_fn,
                     )
                 )
@@ -321,53 +435,124 @@ def _parse_docx_with_images(
     )
 
 
+def _safe_shape_type(shape: Any) -> Any:
+    """Safely read python-pptx shape_type (BaseShape subclasses can raise NotImplementedError)."""
+    try:
+        return shape.shape_type
+    except (AttributeError, NotImplementedError, ValueError, KeyError):
+        return None
+
+
+def _safe_shape_area(shape: Any) -> int:
+    """Safely compute shape bounding box area in EMU^2."""
+    try:
+        return int(shape.width or 0) * int(shape.height or 0)
+    except (AttributeError, NotImplementedError, ValueError, TypeError):
+        return 0
+
+
+def _safe_shape_image_blob(shape: Any) -> Optional[bytes]:
+    """Safely extract embedded picture bytes; skips linked/broken/media shapes without throwing."""
+    try:
+        shape_type = _safe_shape_type(shape)
+        if shape_type != MSO_SHAPE_TYPE.PICTURE and not isinstance(shape, Picture):
+            return None
+        img_obj = shape.image
+        blob = getattr(img_obj, "blob", None) if img_obj is not None else None
+        return bytes(blob) if isinstance(blob, (bytes, bytearray)) and blob else None
+    except (AttributeError, NotImplementedError, ValueError, KeyError):
+        return None
+
+
 def _iter_slide_shapes(shapes: Any) -> Iterator[Any]:
     for shape in shapes:
-        if getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.GROUP:
-            yield from _iter_slide_shapes(shape.shapes)
+        if _safe_shape_type(shape) == MSO_SHAPE_TYPE.GROUP:
+            try:
+                yield from _iter_slide_shapes(shape.shapes)
+            except (AttributeError, NotImplementedError, ValueError):
+                continue
         else:
             yield shape
 
 
 def _parse_pptx_with_images(
-    raw_bytes: bytes, ocr_fn: Callable[[bytes], str]
+    raw_bytes: bytes, *, run_ocr: bool, ocr_fn: Callable[[bytes], str]
 ) -> ParsedDocumentResult:
     prs = Presentation(BytesIO(raw_bytes))
+    slide_area = int(prs.slide_width or 0) * int(prs.slide_height or 0)
     parts: list[str] = []
     images: list[ExtractedImage] = []
     seen_hashes: set[str] = set()
 
     for idx, slide in enumerate(prs.slides, start=1):
+        title_shape: Any = None
         title_text = ""
+        try:
+            title_shape = slide.shapes.title
+            if title_shape is not None and getattr(title_shape, "has_text_frame", False):
+                title_text = (title_shape.text or "").strip()
+        except Exception:
+            title_shape = None
+            title_text = ""
+
         body_lines: list[str] = []
-        if slide.shapes.title and slide.shapes.title.text:
-            title_text = slide.shapes.title.text.strip()
         context_hint = f"Slide {idx}: {title_text}" if title_text else f"Slide {idx}"
 
-        for shape in _iter_slide_shapes(slide.shapes):
-            if getattr(shape, "has_text_frame", False):
-                if not (slide.shapes.title and shape == slide.shapes.title):
-                    text = shape.text_frame.text.strip()
-                    if text:
-                        body_lines.append(text)
-            if getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE:
-                img_obj = getattr(shape, "image", None)
-                blob = getattr(img_obj, "blob", None) if img_obj is not None else None
-                if blob:
-                    anchor = _register_extracted_image(
-                        blob,
-                        context_hint=context_hint,
-                        images=images,
-                        seen_hashes=seen_hashes,
-                        ocr_fn=ocr_fn,
-                    )
-                    if anchor:
-                        body_lines.append(anchor)
+        slide_shapes = list(_iter_slide_shapes(slide.shapes))
+        text_chars = 0
+        for shape in slide_shapes:
+            try:
+                if getattr(shape, "has_text_frame", False):
+                    if not (title_shape is not None and shape == title_shape):
+                        text = (shape.text_frame.text or "").strip()
+                        if text:
+                            text_chars += len(text)
+                            body_lines.append(text)
+                elif getattr(shape, "has_table", False):
+                    table_rows: list[str] = []
+                    for r_idx, row in enumerate(shape.table.rows):
+                        cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                        row_str = "| " + " | ".join(cells) + " |"
+                        table_rows.append(row_str)
+                        text_chars += sum(len(c) for c in cells)
+                        if r_idx == 0:
+                            table_rows.append("| " + " | ".join("---" for _ in cells) + " |")
+                    if table_rows:
+                        body_lines.append("\n".join(table_rows))
+            except Exception as exc:
+                logger.debug(f"Skipping unreadable PPTX text/table shape on slide {idx}: {exc}")
 
-        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-            notes = slide.notes_slide.notes_text_frame.text.strip()
-            if notes:
-                body_lines.append(f"[备注] {notes}")
+        for shape in slide_shapes:
+            blob = _safe_shape_image_blob(shape)
+            if not blob:
+                continue
+            # Skip full-slide decorative background pictures when the slide already has native body text.
+            shape_area = _safe_shape_area(shape)
+            if (
+                slide_area > 0
+                and (shape_area / slide_area) >= 0.85
+                and text_chars >= 30
+            ):
+                continue
+            anchor = _register_extracted_image(
+                blob,
+                context_hint=context_hint,
+                images=images,
+                seen_hashes=seen_hashes,
+                run_ocr=run_ocr,
+                ocr_fn=ocr_fn,
+            )
+            if anchor:
+                body_lines.append(anchor)
+
+        try:
+            if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                notes = (slide.notes_slide.notes_text_frame.text or "").strip()
+                if notes:
+                    body_lines.append(f"[备注] {notes}")
+        except Exception as exc:
+            logger.debug(f"Skipping unreadable PPTX notes on slide {idx}: {exc}")
+
         header = f"## {context_hint}"
         if body_lines:
             parts.append(f"{header}\n" + "\n".join(body_lines))
@@ -384,9 +569,10 @@ def parse_document_with_images(
     filename: str,
     raw_bytes: bytes,
     *,
+    run_ocr: bool = True,
     ocr_fn: Optional[Callable[[bytes], str]] = None,
 ) -> ParsedDocumentResult:
-    """Extract normalized markdown text and embedded OCR-indexed images from txt, md, pdf, docx, or pptx."""
+    """Extract normalized markdown text and embedded images from txt, md, pdf, docx, or pptx."""
     lower = filename.lower()
     if lower.endswith((".txt", ".md")):
         try:
@@ -397,16 +583,26 @@ def parse_document_with_images(
         except UnicodeDecodeError as exc:
             raise InvalidInputError(f"文件 {filename} 编码需为 UTF-8") from exc
 
+    if raw_bytes.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") and lower.endswith(
+        (".docx", ".pptx")
+    ):
+        raise InvalidInputError(
+            f"文件 {filename} 为旧版二进制 Office（.ppt/.doc）或已加密保护的文件，请先在 PowerPoint/Word 中另存为未加密的 .pptx/.docx"
+        )
+
     active_ocr = ocr_fn or extract_text_from_image
     try:
         if lower.endswith(".pdf"):
-            return _parse_pdf_with_images(raw_bytes, active_ocr)
+            return _parse_pdf_with_images(raw_bytes, run_ocr=run_ocr, ocr_fn=active_ocr)
         if lower.endswith(".docx"):
-            return _parse_docx_with_images(raw_bytes, active_ocr)
+            return _parse_docx_with_images(raw_bytes, run_ocr=run_ocr, ocr_fn=active_ocr)
         if lower.endswith(".pptx"):
-            return _parse_pptx_with_images(raw_bytes, active_ocr)
+            return _parse_pptx_with_images(raw_bytes, run_ocr=run_ocr, ocr_fn=active_ocr)
     except Exception as exc:
-        raise InvalidInputError(f"解析文件 {filename} 失败，请确认文件格式有效且未损坏") from exc
+        logger.exception(f"Failed to parse document {filename}: {exc}")
+        raise InvalidInputError(
+            f"解析文件 {filename} 失败（{type(exc).__name__}），请确认文件格式有效且未加密或损坏"
+        ) from exc
     raise InvalidInputError(f"不支持的文件格式: {filename}")
 
 
