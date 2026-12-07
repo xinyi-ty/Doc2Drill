@@ -221,6 +221,7 @@ async def send_chat_message(
             user_message=user_text,
             recent_messages=recent_messages,
             uploaded_images=decoded_images or None,
+            use_weakness_recommendation=payload.use_weakness_recommendation,
         )
         return await _persist_chat_turn_and_build_response(
             conversation_id=conversation_id,
@@ -276,6 +277,7 @@ async def stream_chat_message(
                 uploaded_images=decoded_images or None,
                 on_event=_push_event,
                 stream_text=True,
+                use_weakness_recommendation=payload.use_weakness_recommendation,
             )
             response_model = await _persist_chat_turn_and_build_response(
                 conversation_id=conversation_id,

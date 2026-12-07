@@ -58,3 +58,13 @@ pricing:
   default_cached_input_per_1m: 0.1
   default_output_per_1m: 2.0
   models: {}
+
+adaptive_recommendation:
+  ewma_alpha: 0.45
+  decay_beta: 0.25
+  decay_half_life_days: 7.0
+  exploit_ratio: 0.60
+  explore_ratio: 0.25
+  review_ratio: 0.15
+  weak_threshold: 0.55
+  mastered_threshold: 0.80

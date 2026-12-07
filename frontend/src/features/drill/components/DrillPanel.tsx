@@ -401,6 +401,16 @@ export function DrillPanel({ quizSetId }: { quizSetId: string }) {
         </div>
       )}
 
+      {/* 推荐配比理由条 */}
+      {data?.quiz_set.recommendation_note && (
+        <div className="mx-4 mb-1 flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+          <span className="truncate" title={data.quiz_set.recommendation_note}>
+            {data.quiz_set.recommendation_note}
+          </span>
+        </div>
+      )}
+
       {isLoading || (data?.quiz_set.status === 'generating' && questions.length === 0) ? (
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm text-[var(--text-secondary)]">
           <Loader2 className="mb-3 h-6 w-6 animate-spin text-[var(--text-primary)]" />

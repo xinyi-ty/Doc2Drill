@@ -14,6 +14,7 @@ import {
   PanelRight,
   Plus,
   RefreshCw,
+  Sparkles,
   Square,
   X,
 } from 'lucide-react'
@@ -99,16 +100,19 @@ function ContextRingIndicator({
   const r = 6.5
   const circumference = 2 * Math.PI * r
   const offset = circumference * (1 - pct / 100)
-  const isHigh = pct >= 80
+  const isRed = pct >= 80
+  const isYellow = pct >= 50 && pct < 80
 
   return (
     <div className="group/ctx relative flex items-center">
       <div
         aria-label={`对话上下文占用 ${pct}%（${usedTokens} / ${maxTokens} tokens）`}
         className={`inline-flex h-7 cursor-default items-center gap-1 rounded-full px-1.5 text-[11px] font-medium tabular-nums transition-colors select-none hover:bg-[var(--bg-hover)] ${
-          isHigh
-            ? 'text-amber-600 dark:text-amber-400'
-            : 'text-[var(--text-secondary)]'
+          isRed
+            ? 'text-[var(--status-error)]'
+            : isYellow
+              ? 'text-amber-500 dark:text-amber-400'
+              : 'text-[var(--text-secondary)]'
         }`}
       >
         <svg viewBox="0 0 18 18" className="h-3.5 w-3.5 -rotate-90" aria-hidden="true">
@@ -224,11 +228,14 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   const {
     activeRightTabId,
     isSidebarCollapsed,
+    weaknessAdaptiveEnabled,
     setActiveConversationId,
     openMaterialsTab,
     openQuizSet,
     closeRightTab,
     toggleSidebarCollapsed,
+    setWeaknessAdaptiveEnabled,
+    toggleWeaknessAdaptive,
   } = useWorkspaceStore()
 
   const [input, setInput] = useState('')
@@ -357,10 +364,16 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
       return
     }
     isNearBottomRef.current = true
+    const wantsWeaknessInChat = /(薄弱|错题|弱项|自适应|针对性巩固)/.test(text)
+    const effectiveWeakness = weaknessAdaptiveEnabled || wantsWeaknessInChat
+    if (!weaknessAdaptiveEnabled && wantsWeaknessInChat) {
+      setWeaknessAdaptiveEnabled(true)
+    }
     void startStream({
       conversationId: targetId,
       message: text,
       images: imagesToSend,
+      useWeaknessRecommendation: effectiveWeakness,
       queryClient,
       onErrorRestore: restoreComposer,
     })
@@ -597,6 +610,31 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
             <ImagePlus className="h-4 w-4" />
           </button>
           <ContextRingIndicator contextUsage={detail?.context_usage} />
+          <button
+            type="button"
+            role="switch"
+            aria-checked={weaknessAdaptiveEnabled}
+            onClick={toggleWeaknessAdaptive}
+            title={
+              weaknessAdaptiveEnabled
+                ? '已开启：出题时优先强化薄弱点（点击可切换为正常均衡出题）'
+                : '已关闭：出题时按各模块正常比例均衡出题（作答错题仍会记入权重）'
+            }
+            className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+              weaknessAdaptiveEnabled
+                ? 'border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/10 text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                weaknessAdaptiveEnabled
+                  ? 'bg-[var(--accent-primary)]'
+                  : 'bg-[var(--text-muted)]'
+              }`}
+            />
+            <span>薄弱点出题</span>
+          </button>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -862,6 +900,13 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                                       : '出题中...'}
                               </span>
                             </button>
+
+                            {quizSet?.recommendation_note && (
+                              <div className="mt-2.5 flex items-start gap-1.5 rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+                                <span>{quizSet.recommendation_note}</span>
+                              </div>
+                            )}
 
                             {quizSet?.status === 'generating' &&
                               quizSet.total_batches > 0 && (

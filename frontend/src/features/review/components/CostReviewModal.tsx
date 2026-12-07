@@ -1,7 +1,7 @@
 'use client'
 
 import { useQueryClient } from '@tanstack/react-query'
-import { BookX, ExternalLink, Loader2, Sparkles, X } from 'lucide-react'
+import { BookX, ExternalLink, Loader2, Repeat, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { MarkdownContent } from '@/components/common/MarkdownContent'
 import { useChatStreamStore } from '@/features/chat'
@@ -46,6 +46,8 @@ export function CostReviewModal({
     conversationId ? Boolean(s.streams[conversationId]) : false
   )
   const startStream = useChatStreamStore((s) => s.startStream)
+  const { consolidationMaxQuestions, setWeaknessAdaptiveEnabled } =
+    useWorkspaceStore()
 
   useEffect(() => {
     if (!open) return
@@ -101,53 +103,83 @@ export function CostReviewModal({
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                          个人薄弱点画像与自适应补题
+                          个人薄弱点画像与自适应推荐
                         </h3>
                         <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                          Agent 1 将依据掌握度与高频遗漏点提高薄弱模块出题权重
+                          基于 EWMA 实时掌握度与遗忘衰减，自动平衡强化、探索与复习配比
                         </p>
                       </div>
                       <button
                         type="button"
                         disabled={isStreaming}
                         onClick={() => {
+                          setWeaknessAdaptiveEnabled(true)
                           void startStream({
                             conversationId,
-                            message:
-                              '请根据我的个人薄弱点画像，针对低正确率模块和高频遗漏考点生成 15 道自适应强化变式题（包含单选、填空和简答）。',
+                            message: `请根据我的个人薄弱点画像，开启 adaptive_mode=true 和 use_recommended_quota=true，自主安排不超过 ${consolidationMaxQuestions} 题的智能巩固变式题（可根据实际薄弱点数量适当少于上限；若我在本轮另有指定题数则以我的要求为准）。`,
+                            useWeaknessRecommendation: true,
                             queryClient,
                           })
                           onClose()
                         }}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-primary-fg)] transition-colors hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
+                        title="点击后将自动开启按薄弱点出题开关"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--accent-primary-fg)] shadow-sm transition-colors hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
                       >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>针对薄弱点出 15 题</span>
+                        <Repeat className="h-3.5 w-3.5" />
+                        <span>一键巩固（至多 {consolidationMaxQuestions} 题）</span>
                       </button>
                     </div>
 
-                    <div className="mt-3 flex flex-wrap gap-1.5">
-                      {weaknessData.modules.map((wm) => (
-                        <span
-                          key={wm.module_title}
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] ${
-                            wm.mastery_level === 'weak'
-                              ? 'border-[var(--status-error)]/30 bg-[var(--status-error-soft)] text-[var(--status-error)]'
-                              : wm.mastery_level === 'mastered'
-                                ? 'border-[var(--status-correct)]/30 bg-[var(--status-correct-soft)] text-[var(--status-correct)]'
-                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
-                          }`}
-                        >
-                          <span>{wm.module_title}</span>
-                          <span className="tabular-nums opacity-80">
-                            {wm.answered_count > 0
-                              ? `${Math.round(wm.accuracy * 100)}%`
-                              : '未测'}
-                            {' · '}
-                            {wm.recommended_weight}x
+                    {weaknessData.recommended_buckets &&
+                      Object.values(weaknessData.recommended_buckets).some((v) => v > 0) && (
+                        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                          <span className="font-medium text-[var(--text-primary)]">
+                            推荐配比（10 题基准）：
                           </span>
-                        </span>
-                      ))}
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[var(--status-error-soft)] px-2 py-0.5 font-medium text-[var(--status-error)] tabular-nums">
+                            薄弱强化 {weaknessData.recommended_buckets.exploit ?? 0}
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 font-medium text-[var(--text-primary)] tabular-nums">
+                            盲区探索 {weaknessData.recommended_buckets.explore ?? 0}
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[var(--status-correct-soft)] px-2 py-0.5 font-medium text-[var(--status-correct)] tabular-nums">
+                            防遗忘复习 {weaknessData.recommended_buckets.review ?? 0}
+                          </span>
+                        </div>
+                      )}
+
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {weaknessData.modules.map((wm) => {
+                        const pct =
+                          wm.mastery_score != null
+                            ? Math.round(wm.mastery_score * 100)
+                            : Math.round(wm.accuracy * 100)
+                        const sharePct = Math.round((wm.recommended_share ?? 0) * 100)
+                        const consecWrong = wm.consecutive_wrong ?? 0
+                        return (
+                          <span
+                            key={wm.module_title}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] ${
+                              wm.mastery_level === 'weak'
+                                ? 'border-[var(--status-error)]/30 bg-[var(--status-error-soft)] text-[var(--status-error)]'
+                                : wm.mastery_level === 'mastered'
+                                  ? 'border-[var(--status-correct)]/30 bg-[var(--status-correct-soft)] text-[var(--status-correct)]'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            <span className="font-medium">{wm.module_title}</span>
+                            <span className="tabular-nums opacity-85">
+                              {wm.answered_count > 0 ? `掌握 ${pct}%` : '未测'}
+                              {sharePct > 0 ? ` · 推荐 ${sharePct}%` : ` · ${wm.recommended_weight}x`}
+                            </span>
+                            {consecWrong >= 2 && (
+                              <span className="rounded-full bg-[var(--status-error)] px-1.5 py-0 text-[10px] font-medium text-white tabular-nums">
+                                连错{consecWrong}
+                              </span>
+                            )}
+                          </span>
+                        )
+                      })}
                     </div>
 
                     {weaknessData.modules.some(

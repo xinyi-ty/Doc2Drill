@@ -142,9 +142,11 @@ def _assign_target_chunks_for_batch(
     total_module_batches: int,
     *,
     weak_chunk_counts: Optional[dict[str, int]] = None,
+    chunk_priorities: Optional[dict[str, float]] = None,
+    chunk_mastery_scores: Optional[dict[str, float]] = None,
     is_adaptive: bool = False,
 ) -> list[str]:
-    """Assign target chunk slices to each batch, prioritizing weak chunks in adaptive mode."""
+    """Assign target chunk slices to each batch, rotating priority chunks to prevent bombardment."""
     total_chunks = len(mod_chunks)
     if total_chunks == 0:
         return []
@@ -158,15 +160,28 @@ def _assign_target_chunks_for_batch(
     else:
         selected = [mod_chunks[batch_rank % total_chunks]]
 
-    if is_adaptive and weak_chunk_counts:
+    if is_adaptive and (weak_chunk_counts or chunk_priorities):
+        def _chunk_priority(c: dict[str, Any]) -> float:
+            cid = str(c["id"])
+            p = float((chunk_priorities or {}).get(cid, 0.0))
+            w = float((weak_chunk_counts or {}).get(cid, 0))
+            return p + 0.1 * w
+
         weak_ranked = sorted(
-            [c for c in mod_chunks if weak_chunk_counts.get(str(c["id"]), 0) > 0],
-            key=lambda c: -weak_chunk_counts[str(c["id"])],
+            [
+                c
+                for c in mod_chunks
+                if (weak_chunk_counts or {}).get(str(c["id"]), 0) > 0
+                or (chunk_priorities or {}).get(str(c["id"]), 0.0) > 0.35
+            ],
+            key=lambda c: -_chunk_priority(c),
         )
         if weak_ranked:
+            offset = batch_rank % len(weak_ranked)
+            rotated = weak_ranked[offset:] + weak_ranked[:offset]
             seen_ids: set[str] = set()
             merged: list[dict[str, Any]] = []
-            for c in weak_ranked + selected:
+            for c in rotated + selected:
                 cid = str(c["id"])
                 if cid not in seen_ids:
                     seen_ids.add(cid)
@@ -180,8 +195,18 @@ def _assign_target_chunks_for_batch(
         prefix = f"[{label}] " if label else ""
         title = c.get("heading_path") or c.get("filename") or "正文"
         summary = str(c.get("chunk_summary") or "").strip()[:80] or "见原文"
-        weak_cnt = weak_chunk_counts.get(cid, 0) if (is_adaptive and weak_chunk_counts) else 0
-        weak_tag = f"（历史高频错题切片，出错 {weak_cnt} 次）" if weak_cnt > 0 else ""
+        weak_cnt = (
+            (weak_chunk_counts or {}).get(cid, 0) if is_adaptive else 0
+        )
+        m_score = (
+            (chunk_mastery_scores or {}).get(cid) if is_adaptive else None
+        )
+        tags: list[str] = []
+        if weak_cnt > 0:
+            tags.append(f"历史高频错题切片，出错 {weak_cnt} 次")
+        if m_score is not None:
+            tags.append(f"掌握度 {int(m_score * 100)}%")
+        weak_tag = f"（{'，'.join(tags)}）" if tags else ""
         hints.append(f"{prefix}{title}（{summary}）{weak_tag}")
     return hints
 
@@ -440,6 +465,14 @@ async def _execute_pending_batches(
                     weak_chunk_counts = (
                         mod_weak_ctx.get("weak_chunk_counts") if mod_weak_ctx else None
                     )
+                    chunk_priorities = (
+                        mod_weak_ctx.get("chunk_priorities") if mod_weak_ctx else None
+                    )
+                    chunk_mastery_scores = (
+                        mod_weak_ctx.get("chunk_mastery_scores")
+                        if mod_weak_ctx
+                        else None
+                    )
                     batch_rank, total_mod_batches = batch_rank_map.get(
                         str(batch["id"]), (0, 1)
                     )
@@ -449,6 +482,8 @@ async def _execute_pending_batches(
                         batch_rank,
                         total_mod_batches,
                         weak_chunk_counts=weak_chunk_counts,
+                        chunk_priorities=chunk_priorities,
+                        chunk_mastery_scores=chunk_mastery_scores,
                         is_adaptive=is_adaptive,
                     )
                     weakness_context_text = (

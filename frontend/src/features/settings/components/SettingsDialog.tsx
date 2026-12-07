@@ -2,6 +2,7 @@
 
 import { RefreshCw, X } from 'lucide-react'
 import { useEffect } from 'react'
+import { useWorkspaceStore } from '@/features/workspace'
 import { useSettings } from '../hooks/use-settings'
 
 interface SettingsDialogProps {
@@ -11,6 +12,8 @@ interface SettingsDialogProps {
 
 export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   const { data: settings, refetch, isFetching } = useSettings()
+  const { consolidationMaxQuestions, setConsolidationMaxQuestions } =
+    useWorkspaceStore()
 
   useEffect(() => {
     if (!open) return
@@ -90,6 +93,26 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
               </span>
             </div>
           ))}
+          <div className="flex items-center justify-between gap-4 py-2.5">
+            <div>
+              <div className="text-[var(--text-secondary)]">一键巩固题目上限</div>
+              <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                允许模型少于上限，优先以对话要求为准
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min={5}
+                max={50}
+                value={consolidationMaxQuestions}
+                onChange={(e) => setConsolidationMaxQuestions(Number(e.target.value))}
+                aria-label="一键巩固题目上限"
+                className="w-16 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-right font-mono text-xs text-[var(--text-primary)] tabular-nums focus:border-[var(--border-strong)] focus:outline-none"
+              />
+              <span className="text-[var(--text-muted)]">题</span>
+            </div>
+          </div>
         </div>
 
         <div className="mt-6 flex justify-end gap-2">

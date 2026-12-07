@@ -15,6 +15,7 @@ from src.core.exceptions import (
     InvalidInputError,
 )
 from src.quiz.grader import grade_attempt
+from src.review.weakness import apply_mastery_update
 
 
 class GradingWorker:
@@ -191,6 +192,16 @@ class GradingWorker:
                 await conn.execute(
                     "UPDATE grading_jobs SET status = 'done', updated_at = ? WHERE id = ?",
                     (now, job["job_id"]),
+                )
+                await apply_mastery_update(
+                    conn,
+                    conversation_id=str(job["conversation_id"]),
+                    attempt_id=str(job["attempt_id"]),
+                    module_id=job.get("module_id"),
+                    source_chunk_ids=source_chunk_ids,
+                    verdict=result.verdict,
+                    score=result.score,
+                    tested_at=now,
                 )
                 await conn.commit()
         except Exception as exc:

@@ -28,6 +28,7 @@ from src.quiz.schemas import (
 )
 from src.quiz.service import spawn_quiz_execution
 from src.review.exporter import build_quiz_set_markdown
+from src.review.weakness import apply_mastery_update
 
 router = APIRouter()
 
@@ -40,7 +41,7 @@ async def get_quiz_set(quiz_set_id: str) -> QuizSetDetailResponse:
             qs_cur = await conn.execute(
                 """
                 SELECT id, conversation_id, title, total_count, completed_batches, total_batches,
-                       review_rejected_count, review_discarded_count, status, error_message, created_at
+                       review_rejected_count, review_discarded_count, recommendation_note, status, error_message, created_at
                 FROM quiz_sets WHERE id = ?
                 """,
                 (quiz_set_id,),
@@ -143,9 +144,11 @@ async def submit_answer(
         async with get_connection() as conn:
             cur = await conn.execute(
                 """
-                SELECT a.id AS attempt_id, q.question_type, q.correct_answer
+                SELECT a.id AS attempt_id, q.question_type, q.correct_answer,
+                       q.module_id, q.source_chunk_ids, qs.conversation_id
                 FROM question_attempts a
                 JOIN questions q ON q.id = a.question_id
+                JOIN quiz_sets qs ON qs.id = q.quiz_set_id
                 WHERE a.question_id = ? AND a.quiz_set_id = ?
                 """,
                 (question_id, quiz_set_id),
@@ -173,11 +176,22 @@ async def submit_answer(
                         hit_points = NULL,
                         missed_points = NULL,
                         error_message = NULL,
+                        mastery_synced = 0,
                         submitted_at = ?,
                         graded_at = ?
                     WHERE id = ?
                     """,
                     (serialized_answer, local_result[1], now, now, attempt_id),
+                )
+                await apply_mastery_update(
+                    conn,
+                    conversation_id=str(row["conversation_id"]),
+                    attempt_id=str(attempt_id),
+                    module_id=row["module_id"],
+                    source_chunk_ids=json.loads(row["source_chunk_ids"] or "[]"),
+                    verdict="correct",
+                    score=100,
+                    tested_at=now,
                 )
                 await conn.commit()
                 return SubmitAnswerResponse(
@@ -204,6 +218,7 @@ async def submit_answer(
                         hit_points = NULL,
                         missed_points = NULL,
                         error_message = NULL,
+                        mastery_synced = 0,
                         submitted_at = ?,
                         graded_at = NULL
                     WHERE id = ?
@@ -242,6 +257,7 @@ async def submit_answer(
                     hit_points = NULL,
                     missed_points = NULL,
                     error_message = NULL,
+                    mastery_synced = 0,
                     submitted_at = ?,
                     graded_at = NULL
                 WHERE id = ?
@@ -397,7 +413,8 @@ async def resume_quiz_set(quiz_set_id: str) -> QuizSetSummaryResponse:
             qs_row = await (
                 await conn.execute(
                     """
-                    SELECT id, conversation_id, title, total_count, completed_batches, total_batches, status, error_message, created_at
+                    SELECT id, conversation_id, title, total_count, completed_batches, total_batches,
+                           review_rejected_count, review_discarded_count, recommendation_note, status, error_message, created_at
                     FROM quiz_sets WHERE id = ?
                     """,
                     (quiz_set_id,),

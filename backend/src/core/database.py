@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS quiz_sets (
     review_discarded_count INTEGER NOT NULL DEFAULT 0,
     style_notes TEXT NOT NULL DEFAULT '',
     is_adaptive INTEGER NOT NULL DEFAULT 0,
+    recommendation_note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     error_message TEXT,
     created_at TEXT NOT NULL,
@@ -233,6 +234,7 @@ CREATE TABLE IF NOT EXISTS question_attempts (
     used_tool_lookup INTEGER NOT NULL DEFAULT 0,
     source_citations TEXT,
     error_message TEXT,
+    mastery_synced INTEGER NOT NULL DEFAULT 0,
     submitted_at TEXT,
     graded_at TEXT,
     FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
@@ -272,6 +274,25 @@ CREATE TABLE IF NOT EXISTS artifact_cache (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (cache_type, content_sha256)
 );
+
+CREATE TABLE IF NOT EXISTS knowledge_mastery (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    mastery_score REAL NOT NULL DEFAULT 0.5,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    wrong_count INTEGER NOT NULL DEFAULT 0,
+    consecutive_wrong INTEGER NOT NULL DEFAULT 0,
+    last_verdict TEXT,
+    last_tested_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    UNIQUE (conversation_id, target_type, target_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_mastery_conv
+    ON knowledge_mastery (conversation_id, target_type);
 """
 
 
@@ -350,6 +371,12 @@ async def init_db() -> None:
             conn, "quiz_batches", "focus", "TEXT NOT NULL DEFAULT ''"
         )
         await _ensure_column(conn, "messages", "tool_trace", "TEXT")
+        await _ensure_column(
+            conn, "question_attempts", "mastery_synced", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(
+            conn, "quiz_sets", "recommendation_note", "TEXT NOT NULL DEFAULT ''"
+        )
 
         # Recover grading jobs interrupted mid-flight on previous shutdown.
         await conn.execute(

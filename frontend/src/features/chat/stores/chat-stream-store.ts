@@ -24,6 +24,7 @@ interface StartStreamParams {
   conversationId: string
   message: string
   images?: string[]
+  useWeaknessRecommendation?: boolean
   queryClient: QueryClient
   onErrorRestore?: () => void
 }
@@ -86,6 +87,7 @@ export const useChatStreamStore = create<ChatStreamState>((set, get) => ({
     conversationId,
     message,
     images = [],
+    useWeaknessRecommendation = true,
     queryClient,
     onErrorRestore,
   }) => {
@@ -150,6 +152,7 @@ export const useChatStreamStore = create<ChatStreamState>((set, get) => ({
         conversationId,
         message,
         images,
+        useWeaknessRecommendation,
         signal: abortController.signal,
         handlers: {
           onStatus: ({ label }) => {

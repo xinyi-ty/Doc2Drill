@@ -17,7 +17,7 @@ from src.review.schemas import (
     WeaknessProfileResponse,
     WrongQuestionItem,
 )
-from src.review.weakness import build_weakness_profile
+from src.review.weakness import build_weakness_profile, compute_adaptive_allocation
 
 router = APIRouter()
 
@@ -204,10 +204,25 @@ async def get_weakness_profile(conversation_id: str) -> WeaknessProfileResponse:
                 raise NotFoundError("对话不存在")
 
         profile = await build_weakness_profile(conversation_id)
+        quota = await compute_adaptive_allocation(conversation_id, 10)
+        share_by_mod = {
+            str(item["module_id"]): round(int(item["count"]) / 10.0, 2)
+            for item in quota["module_allocations"]
+        }
+        enriched_modules = []
+        for m in profile["modules"]:
+            mid = str(m.get("module_id") or "")
+            enriched_modules.append(
+                WeaknessModuleResponse(
+                    **m,
+                    recommended_share=share_by_mod.get(mid, 0.0),
+                )
+            )
         return WeaknessProfileResponse(
             conversation_id=conversation_id,
             total_answered=profile["total_answered"],
-            modules=[WeaknessModuleResponse(**m) for m in profile["modules"]],
+            recommended_buckets=quota["bucket_summary"] if quota["is_effective"] else {},
+            modules=enriched_modules,
         )
     except HTTPException:
         raise

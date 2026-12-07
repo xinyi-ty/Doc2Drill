@@ -25,6 +25,8 @@ interface WorkspaceState {
   isSidebarCollapsed: boolean
   rightPanelWidth: number
   theme: ThemeMode
+  weaknessAdaptiveEnabled: boolean
+  consolidationMaxQuestions: number
   pendingJumpTarget: PendingJumpTarget | null
   startNewConversation: () => void
   setActiveConversationId: (id: string | null) => void
@@ -40,6 +42,9 @@ interface WorkspaceState {
   toggleSidebarCollapsed: () => void
   setRightPanelWidth: (width: number) => void
   toggleTheme: () => void
+  setWeaknessAdaptiveEnabled: (enabled: boolean) => void
+  toggleWeaknessAdaptive: () => void
+  setConsolidationMaxQuestions: (limit: number) => void
 }
 
 function upsertRightTab(tabs: RightTab[], nextTab: RightTab): RightTab[] {
@@ -60,6 +65,8 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       isSidebarCollapsed: false,
       rightPanelWidth: 46,
       theme: 'light',
+      weaknessAdaptiveEnabled: true,
+      consolidationMaxQuestions: 15,
       pendingJumpTarget: null,
       startNewConversation: () =>
         set({
@@ -161,6 +168,14 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         }),
       toggleTheme: () =>
         set((state) => ({ theme: state.theme === 'light' ? 'dark' : 'light' })),
+      setWeaknessAdaptiveEnabled: (enabled) =>
+        set({ weaknessAdaptiveEnabled: enabled }),
+      toggleWeaknessAdaptive: () =>
+        set((state) => ({ weaknessAdaptiveEnabled: !state.weaknessAdaptiveEnabled })),
+      setConsolidationMaxQuestions: (limit) =>
+        set({
+          consolidationMaxQuestions: Math.min(50, Math.max(5, Math.round(limit) || 15)),
+        }),
     }),
     {
       name: 'doc2drill-workspace-storage-v2',

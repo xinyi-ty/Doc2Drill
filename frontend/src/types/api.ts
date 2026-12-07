@@ -99,6 +99,7 @@ export interface QuizSetSummary {
   total_batches: number
   review_rejected_count: number
   review_discarded_count: number
+  recommendation_note?: string
   status: 'generating' | 'ready' | 'partial_failed' | 'failed'
   error_message: string | null
   created_at: string
@@ -278,11 +279,16 @@ export interface WeaknessModule {
   avg_score: number
   mastery_level: 'untested' | 'weak' | 'moderate' | 'mastered'
   recommended_weight: number
+  mastery_score?: number | null
+  priority_score?: number
+  consecutive_wrong?: number
+  recommended_share?: number
   top_missed_points: string[]
 }
 
 export interface WeaknessProfile {
   conversation_id: string
   total_answered: number
+  recommended_buckets?: Record<string, number>
   modules: WeaknessModule[]
 }

@@ -56,6 +56,10 @@ class ChatMessageRequest(BaseModel):
         max_length=4,
         description="可选 Base64 Data URL 图片列表（最多 4 张）",
     )
+    use_weakness_recommendation: bool = Field(
+        True,
+        description="是否开启按薄弱点自适应推荐出题；关闭时按正常均衡比例出题",
+    )
 
     @model_validator(mode="after")
     def validate_non_empty(self) -> "ChatMessageRequest":

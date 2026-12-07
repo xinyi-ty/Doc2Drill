@@ -92,12 +92,14 @@ export async function streamChatMessage({
   conversationId,
   message,
   images = [],
+  useWeaknessRecommendation = true,
   signal,
   handlers,
 }: {
   conversationId: string
   message: string
   images?: string[]
+  useWeaknessRecommendation?: boolean
   signal: AbortSignal
   handlers: ChatStreamHandlers
 }): Promise<void> {
@@ -109,7 +111,11 @@ export async function streamChatMessage({
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
-      body: JSON.stringify({ message, images }),
+      body: JSON.stringify({
+        message,
+        images,
+        use_weakness_recommendation: useWeaknessRecommendation,
+      }),
       signal,
     }
   )

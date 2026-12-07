@@ -23,7 +23,7 @@ from src.planning.agent import (
     estimate_tokens,
 )
 from src.quiz.schemas import QuizSetSummaryResponse
-from src.review.weakness import build_weakness_profile
+from src.review.weakness import build_weakness_profile, compute_adaptive_allocation
 
 
 @dataclass
@@ -44,6 +44,7 @@ async def run_chat_turn(
     uploaded_images: Optional[list[tuple[str, bytes]]] = None,
     on_event: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
     stream_text: bool = False,
+    use_weakness_recommendation: bool = True,
 ) -> ChatTurnOutcome:
     """Run one conversational turn with lightweight prefix, compaction, and 6 tools."""
     async with get_connection() as conn:
@@ -97,15 +98,34 @@ async def run_chat_turn(
         f"- 模块 ID: {m['id']} | 标题: {m['title']} | 摘要: {m['summary']}"
         for m in modules
     ]
-    weakness_profile = await build_weakness_profile(conversation_id)
-    if weakness_profile["total_answered"] == 0:
-        weakness_overview = "（尚无历史作答记录）"
-    else:
-        weakness_overview = "\n".join(
-            f"- {m['module_title']}（ID: {m['module_id']}）：已答 {m['answered_count']} 题，"
-            f"正确率 {int(m['accuracy'] * 100)}%，状态={m['mastery_level']}，建议权重={m['recommended_weight']}"
-            for m in weakness_profile["modules"]
+    if not use_weakness_recommendation:
+        weakness_overview = (
+            "（当前已关闭按薄弱点自适应出题：出题时请按各模块正常均衡比例安排，不要刻意偏向错题模块；"
+            "设 adaptive_mode=false 且 use_recommended_quota=false）"
         )
+    else:
+        weakness_profile = await build_weakness_profile(conversation_id)
+        if weakness_profile["total_answered"] == 0:
+            weakness_overview = "（尚无历史作答记录）"
+        else:
+            overview_lines = []
+            for m in weakness_profile["modules"]:
+                m_score = m.get("mastery_score")
+                score_label = f"{int(m_score * 100)}%" if m_score is not None else "未测"
+                consec = int(m.get("consecutive_wrong") or 0)
+                consec_tag = f"，连错={consec}" if consec > 0 else ""
+                overview_lines.append(
+                    f"- {m['module_title']}（ID: {m['module_id']}）：已答 {m['answered_count']} 题，"
+                    f"实时掌握度 {score_label}，状态={m['mastery_level']}，"
+                    f"优先级={m.get('priority_score', 0.0)}{consec_tag}"
+                )
+            ref_quota = await compute_adaptive_allocation(conversation_id, 10)
+            bs = ref_quota["bucket_summary"]
+            overview_lines.append(
+                f"（10 题自适应推荐基准：薄弱强化 {bs['exploit']} 题 / 盲区探索 {bs['explore']} 题 / 防遗忘复习 {bs['review']} 题；"
+                "若用户未限定单一章节，请设 adaptive_mode=true 并配合 use_recommended_quota=true）"
+            )
+            weakness_overview = "\n".join(overview_lines)
     quiz_set_lines = [
         f"- ID: {q['id']} | 标题: {q['title']} | 状态: {q['status']} | 题数: {q['total_count']}"
         for q in recent_quiz_sets
@@ -189,6 +209,7 @@ async def run_chat_turn(
     tool_ctx = ChatToolContext(
         conversation_id=conversation_id,
         planning_status=planning_status,
+        use_weakness_recommendation=use_weakness_recommendation,
     )
     registry = build_chat_tool_registry()
     pending_steps: dict[str, tuple[str, str]] = {}

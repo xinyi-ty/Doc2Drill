@@ -76,6 +76,10 @@ class WeaknessModuleResponse(BaseModel):
     avg_score: float
     mastery_level: Literal["untested", "weak", "moderate", "mastered"]
     recommended_weight: float
+    mastery_score: Optional[float] = None
+    priority_score: float = 0.0
+    consecutive_wrong: int = 0
+    recommended_share: float = 0.0
     top_missed_points: list[str] = Field(default_factory=list)
 
 
@@ -84,4 +88,5 @@ class WeaknessProfileResponse(BaseModel):
 
     conversation_id: str
     total_answered: int
+    recommended_buckets: dict[str, int] = Field(default_factory=dict)
     modules: list[WeaknessModuleResponse]

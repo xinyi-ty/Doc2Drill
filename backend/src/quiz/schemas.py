@@ -16,6 +16,7 @@ class QuizSetSummaryResponse(BaseModel):
     total_batches: int = 0
     review_rejected_count: int = 0
     review_discarded_count: int = 0
+    recommendation_note: str = ""
     status: Literal["generating", "ready", "partial_failed", "failed"]
     error_message: Optional[str] = None
     created_at: str

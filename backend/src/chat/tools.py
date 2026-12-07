@@ -16,7 +16,7 @@ from src.planning.service import delete_conversation_documents, spawn_planning
 from src.quiz.dedup import retrieve_top_chunks
 from src.quiz.schemas import QuizSetSummaryResponse
 from src.quiz.service import create_batches_for_plan, spawn_quiz_execution
-from src.review.weakness import build_weakness_profile
+from src.review.weakness import build_weakness_profile, compute_adaptive_allocation
 
 
 @dataclass
@@ -25,6 +25,7 @@ class ChatToolContext:
 
     conversation_id: str
     planning_status: str
+    use_weakness_recommendation: bool = True
     created_quiz_set: Optional[QuizSetSummaryResponse] = None
     dispatched_quiz_count: int = 0
     mutated_planning: bool = False
@@ -91,6 +92,10 @@ class DispatchQuizArgs(BaseModel):
     style_notes: str = Field("", description="全局难度、场景或出题风格要求")
     adaptive_mode: bool = Field(
         False, description="是否为薄弱点/错题自适应强化模式"
+    )
+    use_recommended_quota: bool = Field(
+        False,
+        description="是否由后端推荐引擎按 60%薄弱强化/25%盲区探索/15%防遗忘复习 自动重算各模块题量配额",
     )
     allocations: list[ModuleAllocation] = Field(
         ..., min_length=1, description="各知识模块题型数量与侧重点分配"
@@ -361,6 +366,83 @@ async def _handle_replan_modules(
     }
 
 
+_BUCKET_LABELS = {
+    "exploit": "薄弱强化",
+    "explore": "盲区探索",
+    "review": "防遗忘复习",
+}
+
+
+def _rebalance_allocations_with_quota(
+    orig_allocations: list[ModuleAllocation],
+    quota_allocs: list[dict[str, Any]],
+) -> list[ModuleAllocation]:
+    """Rebalance module counts to match adaptive quotas while conserving exact question-type totals."""
+    type_pool = (
+        ["single_choice"] * sum(a.single_choice for a in orig_allocations)
+        + ["multiple_choice"] * sum(a.multiple_choice for a in orig_allocations)
+        + ["fill_blank"] * sum(a.fill_blank for a in orig_allocations)
+        + ["short_answer"] * sum(a.short_answer for a in orig_allocations)
+    )
+    focus_by_mod = {a.module_id: a.focus for a in orig_allocations if a.focus.strip()}
+
+    slots: list[dict[str, Any]] = [
+        {
+            "module_id": str(item["module_id"]),
+            "module_title": str(item["module_title"]),
+            "target": int(item["count"]),
+            "bucket": str(item.get("bucket") or "exploit"),
+            "counts": {
+                "single_choice": 0,
+                "multiple_choice": 0,
+                "fill_blank": 0,
+                "short_answer": 0,
+            },
+            "assigned": 0,
+        }
+        for item in quota_allocs
+        if int(item.get("count") or 0) > 0
+    ]
+    if not slots or not type_pool:
+        return orig_allocations
+
+    cursor = 0
+    n_slots = len(slots)
+    for q_type in type_pool:
+        for _ in range(n_slots):
+            slot = slots[cursor]
+            cursor = (cursor + 1) % n_slots
+            if int(slot["assigned"]) < int(slot["target"]):
+                counts_dict = slot["counts"]
+                assert isinstance(counts_dict, dict)
+                counts_dict[q_type] += 1
+                slot["assigned"] = int(slot["assigned"]) + 1
+                break
+
+    rebuilt: list[ModuleAllocation] = []
+    for slot in slots:
+        if int(slot["assigned"]) <= 0:
+            continue
+        mid = str(slot["module_id"])
+        bucket_tag = _BUCKET_LABELS.get(str(slot["bucket"]), "自适应")
+        base_focus = focus_by_mod.get(mid, "")
+        focus_text = f"[{bucket_tag}] {base_focus}".strip() if base_focus else f"[{bucket_tag}]"
+        counts_dict = slot["counts"]
+        assert isinstance(counts_dict, dict)
+        rebuilt.append(
+            ModuleAllocation(
+                module_id=mid,
+                module_title=str(slot["module_title"]),
+                single_choice=counts_dict["single_choice"],
+                multiple_choice=counts_dict["multiple_choice"],
+                fill_blank=counts_dict["fill_blank"],
+                short_answer=counts_dict["short_answer"],
+                focus=focus_text,
+            )
+        )
+    return rebuilt or orig_allocations
+
+
 async def _handle_dispatch_quiz(
     args: DispatchQuizArgs, ctx: ChatToolContext
 ) -> dict[str, Any]:
@@ -414,6 +496,79 @@ async def _handle_dispatch_quiz(
         }
 
     total_count = sum(a.total for a in plan.allocations)
+    recommendation_summary: Optional[dict[str, Any]] = None
+    requested_mod_ids = list(dict.fromkeys(a.module_id for a in plan.allocations))
+
+    if not ctx.use_weakness_recommendation:
+        if plan.adaptive_mode:
+            plan = QuizDispatchPlan(
+                title=plan.title,
+                style_notes=plan.style_notes,
+                adaptive_mode=False,
+                allocations=plan.allocations,
+            )
+    elif args.use_recommended_quota or args.adaptive_mode:
+        # Respect explicit subset scoping when caller only selected a subset of modules.
+        allowed_ids = (
+            requested_mod_ids
+            if len(requested_mod_ids) < len(real_mods)
+            else None
+        )
+        quota = await compute_adaptive_allocation(
+            ctx.conversation_id,
+            total_count,
+            allowed_module_ids=allowed_ids,
+        )
+        if quota["is_effective"] and quota["module_allocations"]:
+            if len(requested_mod_ids) > 1 or allowed_ids is None:
+                rebalanced = _rebalance_allocations_with_quota(
+                    plan.allocations, quota["module_allocations"]
+                )
+                plan = QuizDispatchPlan(
+                    title=plan.title,
+                    style_notes=plan.style_notes,
+                    adaptive_mode=True,
+                    allocations=rebalanced,
+                )
+            recommendation_summary = {
+                "bucket_summary": quota["bucket_summary"],
+                "modules": [
+                    {
+                        "module_title": m["module_title"],
+                        "count": m["count"],
+                        "bucket": _BUCKET_LABELS.get(str(m["bucket"]), m["bucket"]),
+                    }
+                    for m in quota["module_allocations"]
+                ],
+            }
+
+    total_count = sum(a.total for a in plan.allocations)
+    recommendation_note = ""
+
+    if recommendation_summary is not None:
+        parts: list[str] = []
+        bs = recommendation_summary["bucket_summary"]
+        mod_items = recommendation_summary["modules"]
+        for b_key, b_label in (
+            ("exploit", "薄弱强化"),
+            ("explore", "盲区探索"),
+            ("review", "防遗忘复习"),
+        ):
+            cnt = int(bs.get(b_key, 0))
+            if cnt > 0:
+                matched_titles = [
+                    str(m["module_title"])
+                    for m in mod_items
+                    if m["bucket"] == b_label
+                ]
+                title_hint = (
+                    f"（{'、'.join(matched_titles[:2])}{'等' if len(matched_titles) > 2 else ''}）"
+                    if matched_titles
+                    else ""
+                )
+                parts.append(f"{b_label} {cnt} 题{title_hint}")
+        if parts:
+            recommendation_note = f"自适应配比（{total_count}题）：" + "、".join(parts)
 
     quiz_set_id = str(uuid.uuid4())
     now = utc_now_iso()
@@ -422,8 +577,8 @@ async def _handle_dispatch_quiz(
             """
             INSERT INTO quiz_sets
             (id, conversation_id, title, total_count, completed_batches, total_batches,
-             style_notes, is_adaptive, status, created_at)
-            VALUES (?, ?, ?, ?, 0, 0, ?, ?, 'generating', ?)
+             style_notes, is_adaptive, recommendation_note, status, created_at)
+            VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, 'generating', ?)
             """,
             (
                 quiz_set_id,
@@ -432,6 +587,7 @@ async def _handle_dispatch_quiz(
                 total_count,
                 plan.style_notes,
                 1 if plan.adaptive_mode else 0,
+                recommendation_note,
                 now,
             ),
         )
@@ -447,12 +603,13 @@ async def _handle_dispatch_quiz(
         total_count=total_count,
         completed_batches=0,
         total_batches=total_batches,
+        recommendation_note=recommendation_note,
         status="generating",
         error_message=None,
         created_at=now,
     )
     ctx.dispatched_quiz_count += 1
-    return {
+    result_payload: dict[str, Any] = {
         "ok": True,
         "quiz_set_id": quiz_set_id,
         "title": plan.title,
@@ -460,6 +617,9 @@ async def _handle_dispatch_quiz(
         "total_batches": total_batches,
         "adaptive_mode": plan.adaptive_mode,
     }
+    if recommendation_summary is not None:
+        result_payload["recommendation_summary"] = recommendation_summary
+    return result_payload
 
 
 async def _handle_delete_documents(

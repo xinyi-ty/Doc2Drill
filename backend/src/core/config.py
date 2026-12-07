@@ -7,7 +7,7 @@ from typing import Optional
 
 import yaml
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -107,6 +107,28 @@ class PricingConfig(BaseModel):
     models: dict[str, dict[str, float]] = Field(default_factory=dict)
 
 
+class AdaptiveRecommendationConfig(BaseModel):
+    """EWMA knowledge tracing and 60/25/15 adaptive allocation settings."""
+
+    ewma_alpha: float = Field(default=0.45, gt=0.0, le=1.0)
+    decay_beta: float = Field(default=0.25, ge=0.0, le=1.0)
+    decay_half_life_days: float = Field(default=7.0, gt=0.0)
+    exploit_ratio: float = Field(default=0.60, ge=0.0, le=1.0)
+    explore_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+    review_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
+    weak_threshold: float = Field(default=0.55, gt=0.0, lt=1.0)
+    mastered_threshold: float = Field(default=0.80, gt=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def validate_thresholds_and_ratios(self) -> "AdaptiveRecommendationConfig":
+        """Ensure mastery thresholds are ordered and bucket ratios sum positively."""
+        if self.weak_threshold >= self.mastered_threshold:
+            raise ValueError("weak_threshold must be strictly less than mastered_threshold")
+        if self.exploit_ratio + self.explore_ratio + self.review_ratio <= 0.0:
+            raise ValueError("exploit_ratio + explore_ratio + review_ratio must be > 0")
+        return self
+
+
 class ProjectConfig(BaseModel):
     """Top-level configuration loaded from config.yaml."""
 
@@ -118,6 +140,9 @@ class ProjectConfig(BaseModel):
     grading_worker: GradingWorkerConfig = Field(default_factory=GradingWorkerConfig)
     export: ExportConfig = Field(default_factory=ExportConfig)
     pricing: PricingConfig = Field(default_factory=PricingConfig)
+    adaptive_recommendation: AdaptiveRecommendationConfig = Field(
+        default_factory=AdaptiveRecommendationConfig
+    )
 
 
 class ModelEnvConfig(BaseModel):
