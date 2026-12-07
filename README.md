@@ -4,16 +4,6 @@
 
 ---
 
-## 界面预览
-
-> **TODO（待补充截图 1：主工作台全景）**
-> 建议展示：左侧历史对话列表、中间流式答疑与工具调用时间线、以及顶部资料与模块状态栏
-
-> **TODO（待补充截图 2：右侧刷题与异步批改面板）**
-> 建议展示：单选/多选/填空/简答交互界面、题号状态网格、Agent 3 采分点对比与原文引用卡片
-
----
-
 ## 核心功能
 
 - **多格式私有资料导入与规划**：支持上传 `.txt`、`.md`、`.pdf`、`.docx`、`.pptx`（单对话上限默认 `250,000` 字），区分「学习资料」与「参考题库」；内嵌图片支持本地 RapidOCR 预识别与出题时按需视觉解析，自动提炼摘要并划分知识模块，支持随时删资料与模块重规划
@@ -152,4 +142,4 @@ npm run dev
 
 - **后端**：Python 3.11+ · FastAPI · aiosqlite（SQLite）· OpenAI Python SDK · PyMuPDF / python-docx / python-pptx / RapidOCR
 - **前端**：Next.js 15 · React 19 · TypeScript · Tailwind CSS · TanStack Query · Zustand
-- **目录结构**：`backend/src/`（按 `conversations`、`documents`、`planning`、`chat`、`quiz`、`review`、`settings` 业务域组织）、`frontend/src/features/`（按功能模块组织）、`qa/`（混沌测试、语义评测与 Playwright 端到端回归集）
+- **目录结构**：`backend/src/`（按 `conversations`、`documents`、`planning`、`chat`、`quiz`、`review`、`settings` 业务域组织）、`frontend/src/features/`（按功能模块组织）

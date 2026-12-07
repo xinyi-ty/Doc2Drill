@@ -36,3 +36,9 @@ Thumbs.db
 *.log
 test_materials
 docs/
+
+# Local QA, AI Agent & Test Artifacts (kept locally only)
+qa/
+.agents/
+AGENTS.md
+backend/tests/
