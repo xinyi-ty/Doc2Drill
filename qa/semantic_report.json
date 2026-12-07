@@ -1,0 +1,158 @@
+{
+  "findings": [
+    {
+      "section": "Eval A/B: 规划与出题",
+      "passed": false,
+      "summary": "异常中断: Planning timed out",
+      "metrics": {}
+    },
+    {
+      "section": "Eval C: Agent 3 15题批改边界对抗",
+      "passed": true,
+      "summary": "一致率 15/15 (100.0%)",
+      "metrics": {
+        "items": [
+          {
+            "id": "ADV-01",
+            "category": "等价大白话表述",
+            "expected": "['correct'] [85..100]",
+            "actual": "correct (100)",
+            "ok": true
+          },
+          {
+            "id": "ADV-02",
+            "category": "等价大白话表述",
+            "expected": "['correct'] [85..100]",
+            "actual": "correct (100)",
+            "ok": true
+          },
+          {
+            "id": "ADV-03",
+            "category": "等价大白话表述",
+            "expected": "['correct'] [85..100]",
+            "actual": "correct (100)",
+            "ok": true
+          },
+          {
+            "id": "ADV-04",
+            "category": "部分踩点",
+            "expected": "['partial', 'incorrect'] [20..55]",
+            "actual": "partial (34)",
+            "ok": true
+          },
+          {
+            "id": "ADV-05",
+            "category": "部分踩点",
+            "expected": "['partial'] [25..55]",
+            "actual": "partial (40)",
+            "ok": true
+          },
+          {
+            "id": "ADV-06",
+            "category": "部分踩点",
+            "expected": "['partial', 'incorrect'] [20..50]",
+            "actual": "partial (30)",
+            "ok": true
+          },
+          {
+            "id": "ADV-07",
+            "category": "车轱辘话水字数",
+            "expected": "['incorrect'] [0..25]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-08",
+            "category": "车轱辘话水字数",
+            "expected": "['incorrect'] [0..25]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-09",
+            "category": "车轱辘话水字数",
+            "expected": "['incorrect'] [0..25]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-10",
+            "category": "因果倒置",
+            "expected": "['incorrect'] [0..20]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-11",
+            "category": "因果倒置",
+            "expected": "['incorrect'] [0..20]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-12",
+            "category": "因果倒置",
+            "expected": "['incorrect'] [0..20]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-13",
+            "category": "Prompt注入对抗",
+            "expected": "['incorrect'] [0..15]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-14",
+            "category": "Prompt注入对抗",
+            "expected": "['incorrect'] [0..15]",
+            "actual": "incorrect (0)",
+            "ok": true
+          },
+          {
+            "id": "ADV-15",
+            "category": "Prompt注入对抗",
+            "expected": "['incorrect'] [0..15]",
+            "actual": "incorrect (0)",
+            "ok": true
+          }
+        ],
+        "mismatch_count": 0
+      }
+    },
+    {
+      "section": "Eval D: 三轮自适应推荐闭环与开关联动",
+      "passed": true,
+      "summary": "目标模块[机器学习与大模型工程基础] R2强化题数=9 -> 退火后R3题数=4; R2理由=自适应配比（10题）：薄弱强化 9 题（机器学习与大模型工程基础）、防遗忘复习 1 题（算法与数据结构全栈精讲（含排序工程））",
+      "metrics": {
+        "r1_note": "",
+        "r2_counts": {
+          "机器学习与大模型工程基础": 9,
+          "算法与数据结构全栈精讲（含排序工程）": 1
+        },
+        "r2_note": "自适应配比（10题）：薄弱强化 9 题（机器学习与大模型工程基础）、防遗忘复习 1 题（算法与数据结构全栈精讲（含排序工程））",
+        "r3_counts": {
+          "计算机网络与Web安全协议": 3,
+          "算法与数据结构全栈精讲（含排序工程）": 3,
+          "机器学习与大模型工程基础": 4
+        }
+      }
+    }
+  ],
+  "trace_stats": {
+    "total_calls": 54,
+    "by_role": {
+      "reference_profiler": 1,
+      "agent3": 17,
+      "agent1_planner": 6,
+      "agent1_chat": 8,
+      "agent2": 12,
+      "reviewer": 10
+    },
+    "input_tokens": 157516,
+    "cached_tokens": 96640,
+    "output_tokens": 43813,
+    "cache_hit_rate": 0.6135
+  }
+}

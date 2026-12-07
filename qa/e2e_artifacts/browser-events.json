@@ -1,0 +1,18 @@
+[
+  {
+    "kind": "console",
+    "type": "info",
+    "text": "%cDownload the React DevTools for a better development experience: https://react.dev/link/react-devtools font-weight:bold"
+  },
+  {
+    "kind": "console",
+    "type": "info",
+    "text": "%cDownload the React DevTools for a better development experience: https://react.dev/link/react-devtools font-weight:bold"
+  },
+  {
+    "kind": "requestfailed",
+    "url": "http://127.0.0.1:50435/api/conversations/5db10e1a-7c03-4c59-b53a-bd3a66ab1b02/chat/stream",
+    "method": "POST",
+    "reason": "net::ERR_ABORTED"
+  }
+]

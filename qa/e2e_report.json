@@ -1,0 +1,47 @@
+{
+  "status": "PASS",
+  "scenarios": {
+    "scenario_1_core_and_panel_toggle": {
+      "passed": true,
+      "split_width": 552,
+      "fullscreen_width": 1200,
+      "restored_width": 552
+    },
+    "scenario_2_rapid_submit_and_silent_grade": {
+      "passed": true,
+      "max_switch_latency_ms": 62.61,
+      "last_submit_ui_ms": 155.39,
+      "over_100ms_count": 0,
+      "silent_ui_updated": true
+    },
+    "scenario_3a_reload_recovery": {
+      "passed": true
+    },
+    "scenario_3b_stop_streaming": {
+      "passed": true
+    },
+    "scenario_4_hover_and_viewport": {
+      "passed": true,
+      "hover_width_diff": 0,
+      "hover_height_diff": 0.0
+    }
+  },
+  "switch_latencies_ms": [
+    53.32,
+    62.61,
+    54.83,
+    45.75,
+    55.83,
+    53.46,
+    53.67,
+    57.16,
+    50.37
+  ],
+  "telemetry": {
+    "total_events": 3,
+    "console_errors": 0,
+    "page_errors": 0,
+    "http_5xx": 0
+  },
+  "last_submit_ui_ms": 155.39
+}
