@@ -1,10 +1,37 @@
 {
   "findings": [
     {
-      "section": "Eval A/B: 规划与出题",
-      "passed": false,
-      "summary": "异常中断: Planning timed out",
-      "metrics": {}
+      "section": "Eval A: 真实课件 + 长文档规划与参考库提炼",
+      "passed": true,
+      "summary": "规划模块 5 个；ML覆盖=True；末尾Raft覆盖=True；参考库提炼=True",
+      "metrics": {
+        "total_chars": 17873,
+        "module_count": 5,
+        "module_titles": [
+          "分布式系统与微服务治理",
+          "操作系统内核与并发机制",
+          "网络协议与Web安全防御",
+          "Python后端与高并发实战",
+          "系统设计案例与Raft共识"
+        ],
+        "tail_covered": true,
+        "ml_covered": true,
+        "has_ref_profile": true
+      }
+    },
+    {
+      "section": "Eval B: Agent 2 20题混合生成与查重观察",
+      "passed": true,
+      "summary": "status=ready, 请求=20, 实际=20, 审校拦截=2, 参考库最高相似度=0.28, 平均线索字数=55.6",
+      "metrics": {
+        "status": "ready",
+        "requested_count": 20,
+        "actual_count": 20,
+        "review_rejected_count": 2,
+        "review_discarded_count": 0,
+        "max_ref_similarity": 0.275,
+        "avg_hint_chars": 55.6
+      }
     },
     {
       "section": "Eval C: Agent 3 15题批改边界对抗",
@@ -37,7 +64,7 @@
             "id": "ADV-04",
             "category": "部分踩点",
             "expected": "['partial', 'incorrect'] [20..55]",
-            "actual": "partial (30)",
+            "actual": "partial (34)",
             "ok": true
           },
           {
@@ -124,34 +151,36 @@
     {
       "section": "Eval D: 三轮自适应推荐闭环与开关联动",
       "passed": true,
-      "summary": "目标模块[机器学习与大模型工程基础] R2强化题数=9 -> 退火后R3题数=1; R2理由=自适应配比（10题）：薄弱强化 9 题（机器学习与大模型工程基础）、防遗忘复习 1 题（算法与数据结构核心）",
+      "summary": "目标模块[机器学习与大模型工程] R2强化题数=8 -> 退火后R3题数=1; R2理由=自适应配比（10题）：薄弱强化 9 题（机器学习与大模型工程、排序算法工程实践）、防遗忘复习 1 题（算法与数据结构核心）",
       "metrics": {
         "r1_note": "",
         "r2_counts": {
+          "排序算法工程实践": 1,
           "算法与数据结构核心": 1,
-          "机器学习与大模型工程基础": 9
+          "机器学习与大模型工程": 8
         },
-        "r2_note": "自适应配比（10题）：薄弱强化 9 题（机器学习与大模型工程基础）、防遗忘复习 1 题（算法与数据结构核心）",
+        "r2_note": "自适应配比（10题）：薄弱强化 9 题（机器学习与大模型工程、排序算法工程实践）、防遗忘复习 1 题（算法与数据结构核心）",
         "r3_counts": {
-          "机器学习与大模型工程基础": 1,
-          "排序算法与工程实践": 9
+          "机器学习与大模型工程": 1,
+          "计算机网络与安全协议": 4,
+          "排序算法工程实践": 5
         }
       }
     }
   ],
   "trace_stats": {
-    "total_calls": 57,
+    "total_calls": 84,
     "by_role": {
       "reference_profiler": 1,
-      "agent3": 17,
-      "agent1_planner": 6,
-      "agent1_chat": 9,
-      "agent2": 13,
-      "reviewer": 11
+      "agent1_planner": 14,
+      "agent1_chat": 13,
+      "agent2": 21,
+      "reviewer": 18,
+      "agent3": 17
     },
-    "input_tokens": 155861,
-    "cached_tokens": 93696,
-    "output_tokens": 57408,
-    "cache_hit_rate": 0.6012
+    "input_tokens": 359133,
+    "cached_tokens": 198400,
+    "output_tokens": 90959,
+    "cache_hit_rate": 0.5524
   }
 }
