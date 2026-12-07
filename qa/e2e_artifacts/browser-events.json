@@ -11,7 +11,7 @@
   },
   {
     "kind": "requestfailed",
-    "url": "http://127.0.0.1:50435/api/conversations/5db10e1a-7c03-4c59-b53a-bd3a66ab1b02/chat/stream",
+    "url": "http://127.0.0.1:56656/api/conversations/1405f2be-f387-42c7-bce6-d4d5e9eb6aff/chat/stream",
     "method": "POST",
     "reason": "net::ERR_ABORTED"
   }

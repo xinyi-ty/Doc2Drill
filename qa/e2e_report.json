@@ -9,8 +9,8 @@
     },
     "scenario_2_rapid_submit_and_silent_grade": {
       "passed": true,
-      "max_switch_latency_ms": 62.61,
-      "last_submit_ui_ms": 155.39,
+      "max_switch_latency_ms": 54.94,
+      "last_submit_ui_ms": 147.69,
       "over_100ms_count": 0,
       "silent_ui_updated": true
     },
@@ -27,15 +27,15 @@
     }
   },
   "switch_latencies_ms": [
-    53.32,
-    62.61,
-    54.83,
-    45.75,
-    55.83,
-    53.46,
-    53.67,
-    57.16,
-    50.37
+    37.17,
+    52.04,
+    47.22,
+    54.94,
+    54.41,
+    52.84,
+    51.06,
+    49.01,
+    49.07
   ],
   "telemetry": {
     "total_events": 3,
@@ -43,5 +43,5 @@
     "page_errors": 0,
     "http_5xx": 0
   },
-  "last_submit_ui_ms": 155.39
+  "last_submit_ui_ms": 147.69
 }

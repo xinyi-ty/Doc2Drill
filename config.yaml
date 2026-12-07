@@ -41,6 +41,9 @@ llm:
   grading_temperature: 0.1
   chat_max_tool_rounds: 6
   chat_tool_result_max_chars: 12000
+  compact_trigger_history_tokens: 64000
+  compact_keep_recent_tokens: 16000
+  compact_max_total_tokens: 256000
 
 grading_worker:
   poll_interval_sec: 1.0

@@ -1,7 +1,7 @@
 'use client'
 
 import { RefreshCw, X } from 'lucide-react'
-import { useEffect } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useWorkspaceStore } from '@/features/workspace'
 import { useSettings } from '../hooks/use-settings'
 
@@ -14,15 +14,43 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   const { data: settings, refetch, isFetching } = useSettings()
   const { consolidationMaxQuestions, setConsolidationMaxQuestions } =
     useWorkspaceStore()
+  const [limitDraft, setLimitDraft] = useState(
+    String(consolidationMaxQuestions)
+  )
+
+  useEffect(() => {
+    if (open) {
+      setLimitDraft(String(consolidationMaxQuestions))
+    }
+  }, [open, consolidationMaxQuestions])
+
+  const commitConsolidationLimit = useCallback(
+    (rawValue: string) => {
+      const parsed = Number.parseInt(rawValue, 10)
+      if (Number.isNaN(parsed)) {
+        setLimitDraft(String(consolidationMaxQuestions))
+        return
+      }
+      const clamped = Math.min(100, Math.max(10, parsed))
+      setConsolidationMaxQuestions(clamped)
+      setLimitDraft(String(clamped))
+    },
+    [consolidationMaxQuestions, setConsolidationMaxQuestions]
+  )
+
+  const handleClose = useCallback(() => {
+    commitConsolidationLimit(limitDraft)
+    onClose()
+  }, [commitConsolidationLimit, limitDraft, onClose])
 
   useEffect(() => {
     if (!open) return
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape') handleClose()
     }
     window.addEventListener('keydown', handleKey)
     return () => window.removeEventListener('keydown', handleKey)
-  }, [open, onClose])
+  }, [open, handleClose])
 
   if (!open) return null
 
@@ -48,7 +76,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div
         role="dialog"
@@ -71,7 +99,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="关闭"
             className="rounded-full p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -97,16 +125,22 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
             <div>
               <div className="text-[var(--text-secondary)]">一键巩固题目上限</div>
               <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                允许模型少于上限，优先以对话要求为准
+                范围 10–100 题，允许模型少于上限且优先以对话要求为准
               </div>
             </div>
             <div className="flex items-center gap-1.5">
               <input
-                type="number"
-                min={5}
-                max={50}
-                value={consolidationMaxQuestions}
-                onChange={(e) => setConsolidationMaxQuestions(Number(e.target.value))}
+                type="text"
+                inputMode="numeric"
+                value={limitDraft}
+                onChange={(e) => setLimitDraft(e.target.value.replace(/\D/g, ''))}
+                onBlur={() => commitConsolidationLimit(limitDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitConsolidationLimit(limitDraft)
+                    e.currentTarget.blur()
+                  }
+                }}
                 aria-label="一键巩固题目上限"
                 className="w-16 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-right font-mono text-xs text-[var(--text-primary)] tabular-nums focus:border-[var(--border-strong)] focus:outline-none"
               />
@@ -127,7 +161,7 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="rounded-full bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-[var(--accent-primary-fg)] transition-colors hover:bg-[var(--accent-primary-hover)]"
           >
             关闭

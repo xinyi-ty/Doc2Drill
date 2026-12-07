@@ -44,6 +44,10 @@ class DocumentsConfig(BaseModel):
     chunk_size_chars: int = 4000
     chunk_overlap_chars: int = 300
     max_concurrent_summaries: int = 4
+    ocr_max_concurrency: int = 4
+    ocr_per_image_timeout_sec: float = 8.0
+    ocr_total_budget_sec: float = 30.0
+    ocr_min_image_side_px: int = 64
 
 
 class QuizGenerationConfig(BaseModel):

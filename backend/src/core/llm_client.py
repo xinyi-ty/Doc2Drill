@@ -253,6 +253,20 @@ async def _managed_llm_client(
         await client.close()
 
 
+def _is_reasoning_effort_unsupported(exc: Exception) -> bool:
+    """Detect HTTP 400 errors caused by an upstream gateway rejecting reasoning_effort."""
+    status = getattr(exc, "status_code", None)
+    if status is not None and int(status) != 400:
+        return False
+    msg = str(exc).lower()
+    if "reasoning_effort" not in msg:
+        return False
+    return any(
+        hint in msg
+        for hint in ("unrecognized", "unknown", "unsupported", "not supported", "invalid", "extra")
+    )
+
+
 async def _invoke_completion(
     client: AsyncOpenAI,
     *,
@@ -262,9 +276,21 @@ async def _invoke_completion(
     usage_context: Optional[dict[str, Optional[str]]],
 ) -> Any:
     """Invoke non-streaming completion, record token usage, and classify errors."""
+    active_kwargs = dict(req_kwargs)
     try:
         t0 = time.perf_counter()
-        response = await client.chat.completions.create(**req_kwargs)
+        try:
+            response = await client.chat.completions.create(**active_kwargs)
+        except Exception as exc:
+            if "reasoning_effort" in active_kwargs and _is_reasoning_effort_unsupported(exc):
+                logger.warning(
+                    f"Model/gateway rejected reasoning_effort for role={role}, retrying without it: {exc}"
+                )
+                active_kwargs.pop("reasoning_effort", None)
+                t0 = time.perf_counter()
+                response = await client.chat.completions.create(**active_kwargs)
+            else:
+                raise
         latency_ms = int((time.perf_counter() - t0) * 1000)
         await _record_usage(role, model, response.usage, latency_ms, usage_context)
         return response
@@ -284,6 +310,7 @@ async def call_llm_structured(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     max_retries: int = 2,
+    reasoning_effort: Optional[str] = None,
     history_messages: Optional[list[dict[str, Any]]] = None,
     images: Optional[list[tuple[str, bytes]]] = None,
     usage_context: Optional[dict[str, Optional[str]]] = None,
@@ -303,18 +330,23 @@ async def call_llm_structured(
     )
 
     last_error = ""
+    current_max_tokens = max_tokens
     async with _managed_llm_client(role) as (client, cfg):
         for attempt in range(max_retries + 1):
+            req_kwargs: dict[str, Any] = {
+                "model": cfg.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": current_max_tokens,
+            }
+            if reasoning_effort:
+                req_kwargs["reasoning_effort"] = reasoning_effort
+
             response = await _invoke_completion(
                 client,
                 role=role,
                 model=cfg.model,
-                req_kwargs={
-                    "model": cfg.model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                },
+                req_kwargs=req_kwargs,
                 usage_context=usage_context,
             )
 
@@ -324,12 +356,16 @@ async def call_llm_structured(
             cleaned = clean_thinking_content(raw)
             if not cleaned:
                 last_error = (
-                    f"模型输出因达到 max_tokens={max_tokens} 上限被截断，未产出完整 JSON"
+                    f"模型输出因达到 max_tokens={current_max_tokens} 上限被截断，未产出完整 JSON"
                     if finish_reason == "length"
                     else "模型返回空内容，未产出合法 JSON"
                 )
                 if attempt >= max_retries:
                     break
+                if finish_reason == "length":
+                    current_max_tokens = min(
+                        8192, max(current_max_tokens * 2, current_max_tokens + 1024)
+                    )
                 messages.append(
                     {
                         "role": "user",
@@ -348,17 +384,31 @@ async def call_llm_structured(
                 last_error = str(parse_exc)
                 if attempt >= max_retries:
                     break
-                # Feed validation failure back to the model for targeted repair.
-                messages.append({"role": "assistant", "content": raw})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"上一次输出的 JSON 校验失败，错误信息：{last_error}\n"
-                            "请严格按照 Schema 修复并仅输出合法 JSON 对象。"
-                        ),
-                    }
-                )
+                if finish_reason == "length":
+                    current_max_tokens = min(
+                        8192, max(current_max_tokens * 2, current_max_tokens + 1024)
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"上一次输出因达到 max_tokens={current_max_tokens} 截断导致 JSON 不完整。"
+                                "请精简思考与冗余描述，直接输出完整且合法的 JSON 对象。"
+                            ),
+                        }
+                    )
+                else:
+                    # Feed validation failure back to the model for targeted repair.
+                    messages.append({"role": "assistant", "content": raw})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"上一次输出的 JSON 校验失败，错误信息：{last_error}\n"
+                                "请严格按照 Schema 修复并仅输出合法 JSON 对象。"
+                            ),
+                        }
+                    )
         raise ExternalServiceError(f"模型输出结构化 JSON 连续失败: {last_error}")
 
 

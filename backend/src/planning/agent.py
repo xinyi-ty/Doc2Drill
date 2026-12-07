@@ -189,7 +189,8 @@ async def _summarize_chunks_with_cache(
                     user_prompt,
                     ChunkSummaryOutput,
                     role="agent1",
-                    max_tokens=512,
+                    max_tokens=1536,
+                    reasoning_effort="low",
                     usage_context=usage_context,
                 )
                 return key, res.summary.strip()

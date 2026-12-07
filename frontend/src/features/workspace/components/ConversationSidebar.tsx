@@ -216,7 +216,7 @@ export function ConversationSidebar({ onOpenSettings }: ConversationSidebarProps
                         : 'text-[var(--text-primary)]/85 hover:bg-[var(--bg-hover)]'
                     }`}
                   >
-                    <span className="block w-full truncate">
+                    <span className="block w-full truncate pr-14">
                       {conv.title}
                     </span>
                     <div

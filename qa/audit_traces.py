@@ -264,7 +264,7 @@ def build_audit_packet(traces_path: Path) -> dict[str, Any]:
                 "score": parsed.get("score"),
                 "explanation": parsed.get("explanation"),
                 "hit_points": parsed.get("hit_points"),
-                "missing_points": parsed.get("missing_points"),
+                "missed_points": parsed.get("missed_points"),
             }
         )
 

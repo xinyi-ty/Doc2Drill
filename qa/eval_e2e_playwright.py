@@ -459,7 +459,8 @@ def run_e2e() -> dict[str, Any]:
                     else:
                         panel.get_by_role("button", name="下一题", exact=True).click()
                     expect(panel.get_by_text(f"第 {q_num} / 6 题")).to_be_visible()
-                    expect(panel.get_by_text("得分：").first).to_be_visible(timeout=25000)
+                    expect(panel.get_by_text("回答错误").first).to_be_visible(timeout=25000)
+                    expect(panel.get_by_text("得分：0 分").first).to_be_visible(timeout=5000)
                     expect(panel.get_by_text("Agent 3 正在后台异步")).to_be_hidden(timeout=25000)
 
                 page.screenshot(path=str(ARTIFACTS_DIR / "03_after_reload.png"), full_page=True)
@@ -505,6 +506,28 @@ def run_e2e() -> dict[str, Any]:
                     raise AssertionError(
                         f"侧栏悬停出现宽度或高度抖动: before={before_box}, after={after_box}"
                     )
+                pad_right = row_title.evaluate(
+                    "el => parseFloat(getComputedStyle(el).paddingRight || '0')"
+                )
+                if pad_right < 48:
+                    raise AssertionError(f"侧栏标题右侧未预留足够安全内边距: paddingRight={pad_right}")
+
+                # Verify SettingsDialog consolidation limit plain input (10~100, no spin buttons)
+                page.get_by_role("button", name="API 设置").click()
+                limit_input = page.get_by_label("一键巩固题目上限")
+                expect(limit_input).to_be_visible()
+                assert limit_input.get_attribute("type") == "text"
+                limit_input.fill("5")
+                limit_input.press("Enter")
+                expect(limit_input).to_have_value("10")
+                limit_input.fill("200")
+                limit_input.press("Enter")
+                expect(limit_input).to_have_value("100")
+                limit_input.fill("35")
+                limit_input.press("Enter")
+                expect(limit_input).to_have_value("35")
+                page.get_by_role("button", name="关闭", exact=True).last.click()
+                expect(limit_input).to_be_hidden()
 
                 ctx_indicator = page.locator('[aria-label^="对话上下文占用"]').first
                 expect(ctx_indicator).to_be_visible()

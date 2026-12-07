@@ -174,7 +174,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         set((state) => ({ weaknessAdaptiveEnabled: !state.weaknessAdaptiveEnabled })),
       setConsolidationMaxQuestions: (limit) =>
         set({
-          consolidationMaxQuestions: Math.min(50, Math.max(5, Math.round(limit) || 15)),
+          consolidationMaxQuestions: Math.min(100, Math.max(10, Math.round(limit) || 15)),
         }),
     }),
     {

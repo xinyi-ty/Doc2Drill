@@ -94,7 +94,8 @@ async def generate_module_questions(
         "4. short_answer 必须提供 rubric_points（2~4 条核心采分点，weight 之和为 100），answer_hint 简明概括要点。\n"
         "5. 若提供了参考题库风格，请对齐其提问方式与干扰项设计风格，严禁照抄已有原题或与避重题干重复。\n"
         "6. 若资料包含【关联图片视觉精解】或图片占位符，请结合图解内容出题；严禁在题干或选项中直接输出内部 `[图片 id=...]` 占位标记。\n"
-        "7. 原文每个切片均以 `[C1]`、`[C2]` 等短编号开头，每道题必须在 `source_chunk_ids` 中填入 1~2 个实际依据的切片短编号（如 `['C1']`），严禁编造不存在的编号，且题干中不得出现 `[C1]` 等内部编号。\n\n"
+        "7. 原文每个切片均以 `[C1]`、`[C2]` 等短编号开头，每道题必须在 `source_chunk_ids` 中填入 1~2 个实际依据的切片短编号（如 `['C1']`），严禁编造不存在的编号，且题干中不得出现 `[C1]` 等内部编号。\n"
+        "8. 严禁超纲外推：题干、正确选项与标准答案中的技术结论必须完全来源于给定原文，不得夹带原文未提及的扩展结论或部署技巧。\n\n"
         f"【知识模块】{module_title}\n"
         f"【模块摘要】{module_summary}\n"
         f"{ref_block}\n"
@@ -104,7 +105,10 @@ async def generate_module_questions(
     avoid_block = ""
     if avoid_stems:
         joined = "\n".join(f"- {s}" for s in avoid_stems[:25])
-        avoid_block = f"\n【以下题目已生成或已存在，请勿重复】\n{joined}\n"
+        avoid_block = (
+            "\n【以下题目已生成或已存在，请勿重复，且同一子考点不可用相似选项结构反复出题】\n"
+            f"{joined}\n"
+        )
 
     coverage_block = ""
     if target_chunk_hints:
@@ -124,7 +128,8 @@ async def generate_module_questions(
     weakness_block = ""
     if weakness_context and weakness_context.strip():
         weakness_block = (
-            "\n【历史错题与薄弱考点（请针对相同薄弱考点更换场景、条件或设问角度命制变式题，严禁照抄原题题干）】\n"
+            "\n【历史错题与薄弱考点（针对同一薄弱子考点本批最多命制 1~2 道换场景、换条件或换题型的变式题，"
+            "其余题目须覆盖模块内其他切片与知识点，严禁同考点换壳重复）】\n"
             f"{weakness_context.strip()}\n"
         )
 
@@ -142,7 +147,7 @@ async def generate_module_questions(
         user_prompt,
         ModuleQuestionsOutput,
         role="agent2",
-        max_tokens=4096,
+        max_tokens=min(8192, max(4096, allocation.total * 900)),
         max_retries=2,
         usage_context=usage_context,
     )
@@ -191,7 +196,7 @@ async def rewrite_rejected_questions(
         user_prompt,
         ModuleQuestionsOutput,
         role="agent2",
-        max_tokens=4096,
+        max_tokens=min(8192, max(4096, len(rejected_items) * 900)),
         max_retries=2,
         usage_context=usage_context,
     )

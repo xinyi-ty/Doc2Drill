@@ -436,6 +436,6 @@ async def test_call_llm_structured_handles_length_truncation_empty_content(
                 max_retries=1,
             )
 
-    assert "4096" in str(exc_info.value) and "截断" in str(exc_info.value)
+    assert "8192" in str(exc_info.value) and "截断" in str(exc_info.value)
     assert len(calls) == 2
     assert "截断" in str(calls[1][-1]["content"])

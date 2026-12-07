@@ -83,7 +83,9 @@ class GradingWorker:
                 cursor = await conn.execute(
                     """
                     SELECT j.id AS job_id, j.attempt_id, j.question_id, j.retry_count,
-                           a.user_answer, q.quiz_set_id, qs.conversation_id,
+                           a.user_answer, a.grading_source,
+                           a.verdict AS existing_verdict, a.score AS existing_score,
+                           q.quiz_set_id, qs.conversation_id,
                            q.module_id, q.source_chunk_ids,
                            q.question_type, q.stem, q.options,
                            q.correct_answer, q.answer_hint, q.rubric_points
@@ -160,12 +162,28 @@ class GradingWorker:
                 if result.source_citations
                 else None
             )
+            lock_local_verdict = (
+                job["question_type"] in ("single_choice", "multiple_choice")
+                and job.get("grading_source") == "local_rule"
+                and job.get("existing_verdict") in ("correct", "incorrect")
+            )
+            final_source = "local_rule" if lock_local_verdict else "llm"
+            final_verdict = (
+                str(job["existing_verdict"])
+                if lock_local_verdict
+                else result.verdict
+            )
+            final_score = (
+                int(job["existing_score"])
+                if (lock_local_verdict and job.get("existing_score") is not None)
+                else result.score
+            )
             async with get_connection() as conn:
                 await conn.execute(
                     """
                     UPDATE question_attempts
                     SET grading_status = 'graded',
-                        grading_source = 'llm',
+                        grading_source = ?,
                         verdict = ?,
                         score = ?,
                         explanation = ?,
@@ -178,8 +196,9 @@ class GradingWorker:
                     WHERE id = ?
                     """,
                     (
-                        result.verdict,
-                        result.score,
+                        final_source,
+                        final_verdict,
+                        final_score,
                         result.explanation,
                         json.dumps(result.hit_points, ensure_ascii=False),
                         json.dumps(result.missed_points, ensure_ascii=False),
@@ -199,8 +218,8 @@ class GradingWorker:
                     attempt_id=str(job["attempt_id"]),
                     module_id=job.get("module_id"),
                     source_chunk_ids=source_chunk_ids,
-                    verdict=result.verdict,
-                    score=result.score,
+                    verdict=final_verdict,
+                    score=final_score,
                     tested_at=now,
                 )
                 await conn.commit()

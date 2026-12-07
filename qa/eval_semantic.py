@@ -154,6 +154,10 @@ async def run_eval_a_and_b(client: httpx.AsyncClient, base_url: str) -> tuple[Ev
     ]
     long_doc_bytes = "\n\n".join(long_parts).encode("utf-8")
 
+    await _upload_file(
+        client, base_url, cid, ref_md.name, ref_md.read_bytes(), "text/markdown",
+        doc_role="reference_bank", skip_planning=False,
+    )
     if pptx1.exists():
         await _upload_file(
             client, base_url, cid, pptx1.name, pptx1.read_bytes(),
@@ -168,11 +172,7 @@ async def run_eval_a_and_b(client: httpx.AsyncClient, base_url: str) -> tuple[Ev
         )
     await _upload_file(
         client, base_url, cid, "composite_long_with_raft_tail.md", long_doc_bytes, "text/markdown",
-        skip_planning=True,
-    )
-    await _upload_file(
-        client, base_url, cid, ref_md.name, ref_md.read_bytes(), "text/markdown",
-        doc_role="reference_bank", skip_planning=False,
+        skip_planning=False,
     )
 
     detail = await _wait_planning_ready(client, base_url, cid, timeout_sec=150.0)
