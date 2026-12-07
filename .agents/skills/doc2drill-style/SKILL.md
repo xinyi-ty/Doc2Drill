@@ -1,82 +1,84 @@
 ---
 name: doc2drill-style
-description: Project code style profile for DOC2Drill (Python FastAPI backend + TypeScript/React frontend). Use this before writing, editing, or reviewing any backend or frontend code in this project, even if the task does not explicitly mention coding style.
+description: Project code style profile for DOC2Drill (Python FastAPI backend + TypeScript/React frontend), following fastapi-best-practices and bulletproof-react. Use this before writing, editing, or reviewing any backend or frontend code in this project, even if the task does not explicitly mention coding style.
 ---
 
 # DOC2Drill Code Style Profile
 
-Code style profile for DOC2Drill's Python (FastAPI + Pydantic v2 + SQLite) backend and TypeScript (React / Next.js + TanStack Query + Zustand) frontend, derived from `open-notebook` and `ExamGenerator`
+DOC2Drill 项目的唯一编码与架构规范，后端遵循 `fastapi-best-practices`（按业务域内聚），前端遵循 `bulletproof-react`（按 Feature 内聚），不混用其他项目的 Python 风格约定
 
-Formatting and basic linting are enforced by tooling rather than manual rules: `ruff check` (rules `E`, `F`, `I`), `ruff format` (line length 88), `mypy` on Python; `eslint` and `tsc` on TypeScript
+格式化与静态检查由工具链强制保障：Python 侧使用 `ruff check`（规则 `E`、`F`、`I`）、`ruff format`（行宽 88）与 `mypy`；TypeScript 侧使用 `eslint` 与 `tsc --noEmit`
 
 ## 1. Naming Conventions
 
-- **Python**: `snake_case` for modules, functions, and variables; `PascalCase` for Pydantic models, domain classes, and exceptions; `UPPER_SNAKE_CASE` for module constants
-- **TypeScript / React**: `kebab-case.ts` for hooks, stores, and API clients (`use-notebook-chat.ts`, `notebook-columns-store.ts`); `PascalCase.tsx` for React components; `camelCase` for variables and functions; `PascalCase` for interfaces and types
-- **Booleans**: prefix state and flag booleans with `is`, `has`, `loading`, or descriptive past-participle adjectives (`isSending`, `hasHydrated`, `sourcesCollapsed`, `archived`)
+- **Python**：模块、函数、变量与目录统一使用 `snake_case`（禁止 `PascalCase.py` 模块命名）；Pydantic 模型、领域类与异常类使用 `PascalCase`；模块级常量使用 `UPPER_SNAKE_CASE`
+- **TypeScript / React**：Hooks、Stores、API 客户端与工具模块使用 `kebab-case.ts`（如 `use-copy-feedback.ts`、`chat-stream-store.ts`）；React 组件使用 `PascalCase.tsx`；变量与函数使用 `camelCase`；接口与类型使用 `PascalCase`
+- **Booleans**：状态与标志布尔值优先以 `is`、`has`、`loading` 或过去分词形容词开头（`isSending`、`hasHydrated`、`sourcesCollapsed`）
 
 ```python
 ASK_MAX_TOKENS = 8192
 
-class CreateSessionRequest(BaseModel):
-    notebook_id: str = Field(..., description="Notebook ID to create session for")
-    title: Optional[str] = Field(None, description="Optional session title")
+class CreateConversationRequest(BaseModel):
+    title: str | None = Field(None, description="Optional conversation title")
 ```
 
 ```typescript
-interface NotebookColumnsState {
+interface WorkspaceLayoutState {
   sourcesCollapsed: boolean
-  notesCollapsed: boolean
   toggleSources: () => void
   setSources: (collapsed: boolean) => void
 }
 ```
 
-## 2. Module, Router, and Component Structure
+## 2. Domain & Feature Directory Structure
 
-- **Thin FastAPI routers**: keep route handlers in `api/routers/*.py` focused on request validation, calling domain/service functions, and returning Pydantic response models; extract shared or multi-step orchestration (such as background job submission) into `api/*_service.py`
-- **Dedicated request/response schemas**: define explicit `*Request` and `*Response` Pydantic v2 `BaseModel` classes at the top of each router or in `api/models.py`, with `Field(..., description=...)`
-- **Single API client + TanStack Query hooks**: route all HTTP calls through one shared `apiClient` (`axios` instance with interceptors), and wrap every server query/mutation in custom hooks under `src/lib/hooks/` using centralized `QUERY_KEYS`
-- **Zustand for persisted UI layout state**: keep sidebar, column collapse, and theme state in small Zustand `persist` stores under `src/lib/stores/`, each with a unique storage `name`
+### Backend (`fastapi-best-practices`)
 
-```python
-@router.get("/chat/sessions", response_model=List[ChatSessionResponse])
-async def get_sessions(notebook_id: str = Query(..., description="Notebook ID")):
-    """Get all chat sessions for a notebook."""
-    ...
+按业务域组织模块，避免按文件类型做全局水平切分，每个业务域自包含路由、契约与服务逻辑：
+
+```text
+backend/src/
+├── core/           # config, database, exceptions, llm_client, tooling
+├── conversations/  # router.py, schemas.py, service.py
+├── documents/      # router.py, schemas.py, service.py, parsers.py, vision.py
+├── planning/       # service.py, agent.py
+├── chat/           # router.py, schemas.py, service.py, tools.py
+├── quiz/           # router.py, schemas.py, service.py, generator.py, reviewer.py, grader.py, dedup.py
+├── review/         # router.py, schemas.py, weakness.py, exporter.py
+├── settings/       # router.py, schemas.py
+└── main.py         # FastAPI app initialization, global exception handlers, router registration
 ```
 
-```typescript
-export function useCreateNotebook() {
-  const queryClient = useQueryClient()
-  const { toast } = useToast()
-  const { t } = useTranslation()
+- **极薄 Router**：`router.py` 只负责参数校验、依赖注入、调用 `service.py` 并返回 Pydantic 响应模型，不直接写 SQL 或多步骤业务编排
+- **显式 Schema 分离**：在各域 `schemas.py` 中明确定义 `*Request` 与 `*Response`（Pydantic v2 `BaseModel`），并用 `Field(..., description=...)` 说明契约
+- **单向依赖边界**：`core/` 不得反向依赖业务域；跨域协作通过目标域的 `service.py` 暴露的稳定函数或数据对象完成
 
-  return useMutation({
-    mutationFn: (data: CreateNotebookRequest) => notebooksApi.create(data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.notebooks })
-      toast({
-        title: t('common.success'),
-        description: t('notebooks.createSuccess'),
-      })
-    },
-    onError: (error: unknown) => {
-      toast({
-        title: t('common.error'),
-        description: t(getApiErrorKey(error, t('common.error'))),
-        variant: 'destructive',
-      })
-    },
-  })
-}
+### Frontend (`bulletproof-react`)
+
+按功能特性（Feature Colocation）内聚代码，避免在顶层 `lib/` 或 `components/` 中平铺单一功能的 Hook、Store 与类型：
+
+```text
+frontend/src/
+├── app/            # Next.js routes, providers, global layout
+├── components/     # Truly cross-feature shared UI primitives
+├── lib/            # Infrastructure singletons (apiClient, queryKeys, generic hooks like use-copy-feedback)
+└── features/
+    ├── workspace/  # components/, api/, hooks/, stores/, types/, index.ts
+    ├── chat/       # components/, api/, hooks/, stores/, types/, index.ts
+    ├── drill/      # components/, api/, hooks/, types/, index.ts
+    ├── review/     # components/, api/, types/, index.ts
+    └── settings/   # components/, api/, types/, index.ts
 ```
+
+- **Public API（`index.ts`）**：每个 Feature 通过根目录 `index.ts` 导出对外组件、Hook 与类型；其他 Feature 或 `app/` 禁止跨目录直接导入 Feature 内部文件
+- **单一 API 客户端 + TanStack Query**：所有 HTTP 请求复用全局唯一 `apiClient`，服务端状态统一封装为 TanStack Query Hooks，不把原始接口响应塞进全局客户端 Store
+- **Zustand 仅管理客户端 UI 状态**：侧栏折叠、主题、流式临时 UI 状态保留在各自所属域的 Zustand Store 中，持久化 Store 必须提供唯一 `name`
 
 ## 3. Error Handling Philosophy
 
-- **Typed domain exceptions over bare `HTTPException` or `ValueError`**: define a base project exception (e.g., `Doc2DrillError`) and specific subclasses (`NotFoundError`, `InvalidInputError`, `ConfigurationError`, `DatabaseOperationError`, `ExternalServiceError`, `RateLimitError`), mapped to HTTP status codes by global handlers
-- **Preserve typed errors in router catch-alls**: re-raise `HTTPException` and domain errors before any `except Exception` fallback so typed errors reach the global handler with their real status code; sanitize unexpected 500 responses and log with `logger`
-- **Wrap LLM calls with error classification**: catch provider exceptions at the AI boundary, classify them into user-readable typed exceptions, and strip reasoning/thinking tags before parsing structured output
+- **使用类型化领域异常**：统一继承项目根异常 `Doc2DrillError`（如 `NotFoundError`、`InvalidInputError`、`ConfigurationError`、`DatabaseOperationError`、`ExternalServiceError`、`RateLimitError`），由全局异常处理器映射为对应 HTTP 状态码，不在业务层直接抛裸 `HTTPException` 或 `ValueError`
+- **Router 兜底不吞类型化异常**：路由层任何 `except Exception` 兜底前必须先原样 `raise` `HTTPException` 与 `Doc2DrillError`，避免把 4xx/422/429 误转成 500；500 响应仅返回脱敏提示并记录 `logger`
+- **LLM 调用边界分类**：在模型调用边界捕获底层 SDK 异常，转换为可读的领域异常，并在解析结构化输出前清理推理/思考标签
 
 ```python
 try:
@@ -85,89 +87,48 @@ except HTTPException:
     raise
 except Doc2DrillError:
     raise
-except Exception as e:
-    logger.error(f"Error fetching chat sessions: {str(e)}")
-    raise HTTPException(
-        status_code=500, detail=f"Error fetching chat sessions: {str(e)}"
-    )
-```
-
-```python
-try:
-    ai_message = await model.ainvoke(system_prompt)
-    cleaned_content = clean_thinking_content(extract_text_content(ai_message.content))
-    result = parser.parse(cleaned_content)
-except Doc2DrillError:
-    raise
-except Exception as e:
-    error_class, user_message = classify_error(e)
-    raise error_class(user_message) from e
+except Exception as exc:
+    logger.exception(f"Unexpected error in quiz router: {exc}")
+    raise HTTPException(status_code=500, detail="内部服务错误")
 ```
 
 ## 4. Async and Concurrency Discipline
 
-- **Async-first I/O**: every database query, outgoing HTTP call (`httpx.AsyncClient`), and LLM invocation is `async` and `await`-ed; never run blocking I/O directly on the event loop
-- **Fire-and-forget background jobs**: submit long-running tasks (document ingestion, batch question generation, async grading) via a service method that returns a job ID immediately, while workers update persisted state
-- **Ref guards for async React effects**: when an in-flight request or optimistic UI update can race with a background refetch, guard `useEffect` state syncs with a `useRef` flag rather than letting stale refetches overwrite optimistic messages
+- **全链路异步 I/O**：数据库查询（`aiosqlite`）、外部 HTTP 请求与 LLM 调用一律使用 `async`/`await`，禁止在事件循环中直接执行同步阻塞 I/O
+- **后台长任务即发即忘**：文档解析规划、批量出题与异步批改由服务层函数校验前置条件并提交后台任务后立即返回状态或 ID，任务内部自行持久化进度
+- **React 异步竞态防护**：乐观更新或流式输出进行中时，使用 `useRef` 标志位阻止后台 refetch 触发的 `useEffect` 用旧数据覆盖本地态
 
-```typescript
-// Skip effect sync while a send is in flight so a stale refetch
-// does not hide the optimistic user message until the reply arrives.
-useEffect(() => {
-  if (preserveMessagesAfterSendRef.current && !sendingRef.current) {
-    preserveMessagesAfterSendRef.current = false
-    return
-  }
-  if (currentSession?.messages && !sendingRef.current) {
-    setMessages(currentSession.messages)
-  }
-}, [currentSession, isSending])
-```
+## 5. Type Usage
 
-## 5. Comments and Documentation
-
-- **Explain why, not what**: skip comments where symbol names are self-explanatory; use inline comments to document non-obvious constraints, race conditions, token limits, or workarounds
-- **Concise docstrings**: add short one-line docstrings on router endpoints, service methods, and exception classes
+- **Python 3.11+ 原生类型注解**：优先使用内置泛型（`list[str]`、`dict[str, Any]`、`T | None`），所有公开函数、服务接口与 Router 参数/返回值均需完整标注类型
+- **Pydantic v2 建模**：有限枚举值使用 `Literal[...]`，可变默认值使用 `Field(default_factory=...)`，避免在核心业务契约中使用无结构的 `dict[str, Any]` 透传
+- **TypeScript 严格边界**：禁止使用 `any`；捕获异常一律标注为 `unknown` 并显式收窄后再读取信息
 
 ```python
-# Output budget shared by the three Ask stages. The previous 2000 cap
-# silently truncated answers in token-dense languages and left reasoning
-# models with no budget for the visible answer after their thinking.
-ASK_MAX_TOKENS = 8192
-```
-
-## 6. Type Usage
-
-- **Explicit Python signatures and Pydantic v2**: type-annotate all function parameters and return values; use `Literal[...]` for finite domains such as question types and difficulty levels, and `Field(default_factory=...)` for mutable defaults
-- **Strict TypeScript boundaries**: define interfaces for hook parameters, store states, and API DTOs; type caught errors as `unknown` and narrow explicitly instead of using `any`
-
-```python
-class Question(BaseModel):
+class QuestionItem(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     question_text: str
     question_type: Literal["single_choice", "multiple_choice", "fill_blank", "short_answer"]
-    options: Optional[List[str]] = None
+    options: list[str] | None = None
     correct_answer: str
-    explanation: Optional[str] = None
+    explanation: str | None = None
 ```
 
-## 7. Directory Organization
+## 6. Comments and Documentation
 
-- **Layer-separated backend**:
-  - `api/routers/` — HTTP endpoints and request/response schemas
-  - `api/*_service.py` — multi-step orchestration and background job submission
-  - Core domain / AI / database modules separated from HTTP transport
-- **Feature-grouped frontend (`src/`)**:
-  - `lib/api/` — `apiClient` and per-resource API wrappers
-  - `lib/hooks/` — TanStack Query hooks and stateful chat/drill hooks
-  - `lib/stores/` — Zustand client UI stores
-  - `lib/types/` — shared TypeScript API/domain interfaces
-  - `components/` — UI primitives and feature components
+- **解释 Why 而非 What**：自解释的变量与函数不加废话注释；非显而易见的并发约束、Token 预算、状态机边界或外部兼容逻辑必须写清原因
+- **简洁 Docstring**：Router 端点、Service 公开函数与异常类保留一行简洁的 docstring
 
-## 8. What NOT to Default To
+```python
+# Output budget shared across Ask stages so reasoning models retain enough
+# tokens for the visible answer after thinking.
+ASK_MAX_TOKENS = 8192
+```
 
-- **Do not put routes, models, DB queries, and LLM calls into one monolithic `server.py`** — split routers, schemas, domain models, and AI pipelines from the start
-- **Do not raise bare `HTTPException` or `ValueError` for domain errors** — raise typed domain exceptions and let global handlers map them to HTTP status codes
-- **Do not create multiple `axios` instances or `fetch` wrappers** — use the single `apiClient` and wrap calls in TanStack Query hooks
-- **Do not catch `Exception` before re-raising `HTTPException` and domain errors** — swallowing typed exceptions turns 4xx/422/429 responses into 500s
-- **Do not log or return API key values** in any endpoint response or log line
+## 7. What NOT to Default To
+
+- **不要把路由、模型、SQL 与 LLM 调用堆进单一文件**——按业务域拆分 `router.py`、`schemas.py`、`service.py`
+- **不要跨 Feature 深层导入内部实现**——始终通过 `features/<name>/index.ts` 暴露与消费公共接口
+- **不要新建多套 `axios` 实例或零散 `fetch` 封装**——统一通过全局 `apiClient` 与 TanStack Query Hook 访问接口
+- **不要在未重新抛出 `Doc2DrillError` 的情况下捕获 `Exception`**——防止业务错误被静默吞掉或变成 500
+- **不要在任何日志、异常或接口响应中输出 API Key**

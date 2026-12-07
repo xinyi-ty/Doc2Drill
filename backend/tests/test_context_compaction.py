@@ -6,16 +6,16 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from api.main import app
-from doc2drill.agents.planner import (
+from src.core.config import get_project_config
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.llm_client import ChatAgentRunResult
+from src.main import app
+from src.planning.agent import (
     ContextSummaryOutput,
     _select_compaction_split,
     _slice_uncompacted_messages,
     estimate_tokens,
 )
-from doc2drill.config import get_project_config
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.llm_client import ChatAgentRunResult
 
 
 def test_token_estimation_and_compaction_split() -> None:
@@ -79,8 +79,8 @@ async def test_chat_preflight_token_compaction_and_context_usage_api(
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         with (
-            patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_structured),
-            patch("api.chat_agent_service.call_llm_chat_with_tools", side_effect=_fake_chat),
+            patch("src.planning.agent.call_llm_structured", side_effect=_fake_structured),
+            patch("src.chat.service.call_llm_chat_with_tools", side_effect=_fake_chat),
         ):
             # Turn 1 & Turn 2 stay below 300 history tokens -> no compaction, identical system_prompt
             r1 = await ac.post(

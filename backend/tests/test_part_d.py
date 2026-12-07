@@ -9,24 +9,24 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from api.grading_worker import GradingWorker
-from api.main import app
-from api.planning_service import _planning_tasks
-from api.quiz_service import _background_tasks
-from doc2drill.agents.generator import GeneratedQuestion
-from doc2drill.agents.grader import GradingOutput, SourceCitation, _execute_chunk_search
-from doc2drill.agents.planner import (
+from src.core.config import get_project_config
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.llm_client import ChatAgentRunResult
+from src.main import app
+from src.planning.agent import (
     ChunkSummaryOutput,
     ModuleAllocation,
     ModulePlanOutput,
     PlannedModule,
     QuizDispatchPlan,
 )
-from doc2drill.agents.reviewer import ReviewItem
-from doc2drill.config import get_project_config
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.llm_client import ChatAgentRunResult
-from doc2drill.weakness import build_weakness_profile, format_weakness_summary
+from src.planning.service import _planning_tasks
+from src.quiz.generator import GeneratedQuestion
+from src.quiz.grader import GradingOutput, SourceCitation, _execute_chunk_search
+from src.quiz.grading_worker import GradingWorker
+from src.quiz.reviewer import ReviewItem
+from src.quiz.service import _background_tasks
+from src.review.weakness import build_weakness_profile, format_weakness_summary
 
 
 @pytest.fixture()
@@ -54,7 +54,7 @@ async def test_generator_critic_review_and_rewrite_loop(client: AsyncClient) -> 
             modules=[PlannedModule(title="传输层", summary="TCP 机制", source_chunk_ids=[], source_doc_ids=[])]
         )
 
-    with patch("doc2drill.agents.planner.call_llm_structured", side_effect=_mock_planner):
+    with patch("src.planning.agent.call_llm_structured", side_effect=_mock_planner):
         await client.post(
             f"/api/conversations/{conv_id}/documents",
             data={"filename": "tcp.md", "content": "TCP 三次握手用于同步序列号并确认双方收发能力。"},
@@ -124,12 +124,12 @@ async def test_generator_critic_review_and_rewrite_loop(client: AsyncClient) -> 
 
     with (
         patch(
-            "api.chat_agent_service.call_llm_chat_with_tools",
+            "src.chat.service.call_llm_chat_with_tools",
             side_effect=_fake_chat,
         ),
-        patch("api.quiz_service.generate_module_questions", new=AsyncMock(return_value=initial_questions)),
-        patch("api.quiz_service.review_batch_questions", side_effect=_mock_review),
-        patch("api.quiz_service.rewrite_rejected_questions", new=AsyncMock(return_value=rewritten_question)),
+        patch("src.quiz.service.generate_module_questions", new=AsyncMock(return_value=initial_questions)),
+        patch("src.quiz.service.review_batch_questions", side_effect=_mock_review),
+        patch("src.quiz.service.rewrite_rejected_questions", new=AsyncMock(return_value=rewritten_question)),
     ):
         chat_res = await client.post(
             f"/api/conversations/{conv_id}/chat",
@@ -218,7 +218,7 @@ async def test_agent3_tool_use_citations_and_weakness_profile(client: AsyncClien
     )
     worker = GradingWorker()
     with patch(
-        "api.grading_worker.grade_attempt",
+        "src.quiz.grading_worker.grade_attempt",
         new=AsyncMock(
             return_value=GradingOutput(
                 verdict="incorrect",

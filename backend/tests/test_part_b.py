@@ -8,11 +8,12 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from api.main import app
-from api.planning_service import _planning_tasks
-from api.quiz_service import _background_tasks
-from doc2drill.agents.generator import GeneratedQuestion
-from doc2drill.agents.planner import (
+from src.core.config import get_project_config
+from src.core.database import init_db, set_db_path
+from src.core.llm_client import ChatAgentRunResult
+from src.documents.parsers import chunk_document
+from src.main import app
+from src.planning.agent import (
     ChunkSummaryOutput,
     ModuleAllocation,
     ModulePlanOutput,
@@ -20,11 +21,10 @@ from doc2drill.agents.planner import (
     QuizDispatchPlan,
     ReferenceProfileOutput,
 )
-from doc2drill.config import get_project_config
-from doc2drill.database import init_db, set_db_path
-from doc2drill.dedup import find_duplicate_indices, retrieve_top_chunks
-from doc2drill.llm_client import ChatAgentRunResult
-from doc2drill.parsers import chunk_document
+from src.planning.service import _planning_tasks
+from src.quiz.dedup import find_duplicate_indices, retrieve_top_chunks
+from src.quiz.generator import GeneratedQuestion
+from src.quiz.service import _background_tasks
 
 
 @pytest.fixture()
@@ -90,7 +90,7 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
             )
         raise AssertionError(f"Unexpected schema {schema_model}")
 
-    with patch("doc2drill.agents.planner.call_llm_structured", side_effect=_mock_planner_llm):
+    with patch("src.planning.agent.call_llm_structured", side_effect=_mock_planner_llm):
         up_study = await client.post(
             f"/api/conversations/{conv_id}/documents",
             files=[("files", ("net.md", b"# TCP\nTCP three-way handshake and congestion control.", "text/markdown"))],
@@ -172,11 +172,11 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
 
     with (
         patch(
-            "api.chat_agent_service.call_llm_chat_with_tools",
+            "src.chat.service.call_llm_chat_with_tools",
             side_effect=_fake_chat,
         ),
-        patch("api.quiz_service.generate_module_questions", side_effect=_mock_gen),
-        patch("api.quiz_service.asyncio.sleep", new=AsyncMock()),
+        patch("src.quiz.service.generate_module_questions", side_effect=_mock_gen),
+        patch("src.quiz.service.asyncio.sleep", new=AsyncMock()),
     ):
         chat_res = await client.post(
             f"/api/conversations/{conv_id}/chat",
@@ -209,7 +209,7 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
             for i in range(alloc.total)
         ]
 
-    with patch("api.quiz_service.generate_module_questions", side_effect=_mock_gen_resume):
+    with patch("src.quiz.service.generate_module_questions", side_effect=_mock_gen_resume):
         res_resume = await client.post(f"/api/quiz-sets/{qs_id}/resume")
         assert res_resume.status_code == 200
         if _background_tasks:

@@ -13,13 +13,13 @@ from httpx import ASGITransport, AsyncClient
 from openai import APIStatusError
 from pydantic import BaseModel
 
-from api.main import app
-from api.quiz_service import _background_tasks
-from doc2drill.agents.generator import GeneratedQuestion
-from doc2drill.config import get_project_config
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.llm_client import ThinkTagStreamFilter, call_llm_chat_with_tools
-from doc2drill.tooling import ToolRegistry, ToolSpec
+from src.core.config import get_project_config
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.llm_client import ThinkTagStreamFilter, call_llm_chat_with_tools
+from src.core.tooling import ToolRegistry, ToolSpec
+from src.main import app
+from src.quiz.generator import GeneratedQuestion
+from src.quiz.service import _background_tasks
 
 
 def test_think_tag_stream_filter_edge_cases() -> None:
@@ -162,7 +162,7 @@ async def test_streaming_tool_calls_stream_options_fallback_and_usage(
         close=AsyncMock(),
     )
 
-    with patch("doc2drill.llm_client.AsyncOpenAI", return_value=fake_client):
+    with patch("src.core.llm_client.AsyncOpenAI", return_value=fake_client):
         res = await call_llm_chat_with_tools(
             "sys",
             "usr",
@@ -299,9 +299,9 @@ async def test_sse_stream_endpoint_e2e_and_persistence(
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         with (
-            patch("doc2drill.llm_client.AsyncOpenAI", return_value=fake_client),
+            patch("src.core.llm_client.AsyncOpenAI", return_value=fake_client),
             patch(
-                "api.quiz_service.generate_module_questions",
+                "src.quiz.service.generate_module_questions",
                 new=AsyncMock(return_value=[gen_q]),
             ),
         ):
@@ -368,9 +368,9 @@ async def test_sse_stream_cancel_leaves_no_partial_messages(
         close=AsyncMock(),
     )
 
-    from api.chat_agent_service import run_chat_turn
+    from src.chat.service import run_chat_turn
 
-    with patch("doc2drill.llm_client.AsyncOpenAI", return_value=fake_client):
+    with patch("src.core.llm_client.AsyncOpenAI", return_value=fake_client):
         task = asyncio.create_task(
             run_chat_turn(
                 conversation_id=conv_id,

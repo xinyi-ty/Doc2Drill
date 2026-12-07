@@ -11,20 +11,20 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, Field
 
-from api.chat_tools import ChatToolContext, build_chat_tool_registry
-from api.main import app
-from api.quiz_service import (
+from src.chat.tools import ChatToolContext, build_chat_tool_registry
+from src.core.config import get_project_config
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.llm_client import call_llm_chat_with_tools
+from src.core.tooling import ToolRegistry, ToolSpec
+from src.main import app
+from src.planning.agent import ModuleAllocation, QuizDispatchPlan
+from src.quiz.generator import GeneratedQuestion
+from src.quiz.service import (
     _background_tasks,
     _execute_pending_batches,
     create_batches_for_plan,
 )
-from doc2drill.agents.generator import GeneratedQuestion
-from doc2drill.agents.planner import ModuleAllocation, QuizDispatchPlan
-from doc2drill.config import get_project_config
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.llm_client import call_llm_chat_with_tools
-from doc2drill.tooling import ToolRegistry, ToolSpec
-from doc2drill.weakness import build_module_weakness_context
+from src.review.weakness import build_module_weakness_context
 
 
 class _EchoArgs(BaseModel):
@@ -165,7 +165,7 @@ async def test_call_llm_chat_with_tools_concurrency_convergence_and_usage(
         close=AsyncMock(),
     )
 
-    with patch("doc2drill.llm_client.AsyncOpenAI", return_value=fake_client):
+    with patch("src.core.llm_client.AsyncOpenAI", return_value=fake_client):
         res = await call_llm_chat_with_tools(
             "sys",
             "usr",
@@ -301,7 +301,7 @@ async def test_six_chat_tools_isolation_and_guards(tmp_path: Path) -> None:
     )
     assert p_ok is False
 
-    with patch("api.chat_tools.spawn_quiz_generation") as mock_spawn:
+    with patch("src.chat.tools.spawn_quiz_execution") as mock_spawn:
         _, d_ok1 = await registry.execute(
             "dispatch_quiz_generation",
             json.dumps(
@@ -342,21 +342,23 @@ async def test_six_chat_tools_isolation_and_guards(tmp_path: Path) -> None:
         )
         assert d_ok2 is False
 
-    # 5. delete_documents ignores cross-conv doc and triggers replan on own doc
-    with patch("api.chat_tools.spawn_planning", new=AsyncMock(return_value=1)) as sp_del:
+    # 5. delete_documents ignores cross-conv doc and cleans up modules when last study doc deleted
+    with patch("src.planning.service.spawn_planning", new=AsyncMock(return_value=1)) as sp_del:
         _, del_cross_ok = await registry.execute(
             "delete_documents", json.dumps({"doc_ids": [doc2]}), ctx
         )
         assert del_cross_ok is False
         assert sp_del.await_count == 0
 
-        _, del_ok = await registry.execute(
+        del_raw, del_ok = await registry.execute(
             "delete_documents", json.dumps({"doc_ids": [doc1]}), ctx
         )
         assert del_ok is True
-        sp_del.assert_awaited_once_with(conv1, plan_study=True, plan_ref=False)
+        assert json.loads(del_raw)["planning_triggered"] is False
+        assert sp_del.await_count == 0
+        assert ctx.planning_status == "idle"
 
-    # 6. replan_modules blocked after mutation in same turn
+    # 6. replan_modules blocked when no study_material remains
     _, rp_ok = await registry.execute(
         "replan_modules", '{"custom_instruction": "重排"}', ctx
     )
@@ -495,9 +497,9 @@ async def test_agent2_focus_adaptive_context_resume_and_prefix_invariance(
             ]
         )
 
-    with patch("doc2drill.agents.generator.call_llm_structured", side_effect=_fake_structured):
-        # Pass empty style_notes intentionally (simulating spawn_quiz_resume).
-        await _execute_pending_batches(new_qs, conv_id, "")
+    with patch("src.quiz.generator.call_llm_structured", side_effect=_fake_structured):
+        # Simulate resume execution reading style_notes from SQLite.
+        await _execute_pending_batches(new_qs, conv_id)
 
     assert len(captured_prompts) == 3  # 2 initial batches + 1 gap-fill batch
     # Prompt caching: system_prompt must remain byte-for-byte identical across all batches.
@@ -635,9 +637,9 @@ async def test_e2e_chat_multistep_weakness_to_quiz_via_openai_mock(
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         with (
-            patch("doc2drill.llm_client.AsyncOpenAI", return_value=fake_client),
+            patch("src.core.llm_client.AsyncOpenAI", return_value=fake_client),
             patch(
-                "api.quiz_service.generate_module_questions",
+                "src.quiz.service.generate_module_questions",
                 new=AsyncMock(return_value=[gen_q]),
             ),
         ):

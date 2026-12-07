@@ -16,26 +16,26 @@ from PIL import Image, ImageDraw
 from pptx import Presentation
 from pptx.util import Inches
 
-from api.main import app
-from api.planning_service import _planning_tasks
-from doc2drill.agents.planner import (
-    ChunkSummaryOutput,
-    ModulePlanOutput,
-    PlannedModule,
-)
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.exceptions import InvalidInputError
-from doc2drill.llm_client import ChatAgentRunResult
-from doc2drill.parsers import (
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.exceptions import InvalidInputError
+from src.core.llm_client import ChatAgentRunResult
+from src.documents.parsers import (
     _has_potential_text_strokes,
     _safe_shape_type,
     extract_image_ids_from_text,
     parse_document_with_images,
 )
-from doc2drill.vision import (
+from src.documents.vision import (
     enrich_text_with_vision_descriptions,
     process_pending_document_images,
 )
+from src.main import app
+from src.planning.agent import (
+    ChunkSummaryOutput,
+    ModulePlanOutput,
+    PlannedModule,
+)
+from src.planning.service import _planning_tasks
 
 
 def _make_png(width: int, height: int, *, color: tuple[int, int, int] = (255, 255, 255), stripe: bool = False) -> bytes:
@@ -167,7 +167,7 @@ async def test_on_demand_vision_enrichment_caches_and_cascades(tmp_path: Path) -
     source_text = f"## Slide 1: 流程\n[图片 id={img_id} | 位置=Slide 1: 流程 | 图内OCR文字=A -> B]"
     mock_vision = AsyncMock(return_value="流程图显示节点 A 向节点 B 发送请求。")
 
-    with patch("doc2drill.vision.call_llm_vision_text", new=mock_vision):
+    with patch("src.documents.vision.call_llm_vision_text", new=mock_vision):
         enriched_1 = await enrich_text_with_vision_descriptions(conv_id, source_text)
         enriched_2 = await enrich_text_with_vision_descriptions(conv_id, source_text)
 
@@ -255,8 +255,8 @@ async def test_chat_qa_shares_vision_cache_and_accepts_uploaded_images(
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         with (
-            patch("doc2drill.vision.call_llm_vision_text", new=mock_vision),
-            patch("api.chat_agent_service.call_llm_chat_with_tools", side_effect=_fake_chat),
+            patch("src.documents.vision.call_llm_vision_text", new=mock_vision),
+            patch("src.chat.service.call_llm_chat_with_tools", side_effect=_fake_chat),
         ):
             # 1) QA hits document image via search_study_materials -> triggers vision once & caches it
             resp1 = await ac.post(
@@ -402,8 +402,8 @@ async def test_deferred_background_ocr_multi_pptx_and_all_formats_cache(
         conv1 = (await ac.post("/api/conversations", json={"title": "多文件"})).json()["id"]
 
         with (
-            patch("doc2drill.vision.extract_text_from_image", side_effect=_fake_ocr),
-            patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_planner),
+            patch("src.documents.vision.extract_text_from_image", side_effect=_fake_ocr),
+            patch("src.planning.agent.call_llm_structured", side_effect=_fake_planner),
         ):
             # Upload 5 PPTX sequentially with skip_planning on 0..3, plus 1 DOCX & 1 PDF
             files_seq = [

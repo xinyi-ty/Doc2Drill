@@ -6,25 +6,25 @@ from unittest.mock import patch
 
 import pytest
 
-from api.quiz_service import (
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.planning.agent import (
+    ModuleAllocation,
+    PlannedModule,
+    _normalize_module_chunk_assignments,
+)
+from src.quiz.dedup import extract_relevant_excerpt, retrieve_top_chunks
+from src.quiz.generator import (
+    GeneratedQuestion,
+    ModuleQuestionsOutput,
+    generate_module_questions,
+)
+from src.quiz.grader import _execute_chunk_search
+from src.quiz.service import (
     _assign_target_chunks_for_batch,
     _build_labeled_module_text,
     _build_targeted_review_text,
     _resolve_question_chunk_ids,
 )
-from doc2drill.agents.generator import (
-    GeneratedQuestion,
-    ModuleQuestionsOutput,
-    generate_module_questions,
-)
-from doc2drill.agents.grader import _execute_chunk_search
-from doc2drill.agents.planner import (
-    ModuleAllocation,
-    PlannedModule,
-    _normalize_module_chunk_assignments,
-)
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.dedup import extract_relevant_excerpt, retrieve_top_chunks
 
 
 def test_chunk_label_resolution_and_targeted_review_beyond_18k() -> None:
@@ -263,7 +263,7 @@ async def test_batch_coverage_hints_preserve_system_prefix() -> None:
         )
 
     alloc = ModuleAllocation(module_id="m1", module_title="总览", single_choice=1)
-    with patch("doc2drill.agents.generator.call_llm_structured", side_effect=_fake_structured):
+    with patch("src.quiz.generator.call_llm_structured", side_effect=_fake_structured):
         await generate_module_questions("总览", "摘要", module_text, alloc, target_chunk_hints=h0)
         await generate_module_questions("总览", "摘要", module_text, alloc, target_chunk_hints=h1)
 
@@ -394,8 +394,8 @@ async def test_call_llm_structured_handles_length_truncation_empty_content(
 
     from pydantic import BaseModel
 
-    from doc2drill.exceptions import ExternalServiceError
-    from doc2drill.llm_client import call_llm_structured
+    from src.core.exceptions import ExternalServiceError
+    from src.core.llm_client import call_llm_structured
 
     class _DummyOut(BaseModel):
         ok: bool
@@ -426,7 +426,7 @@ async def test_call_llm_structured_handles_length_truncation_empty_content(
         async def close(self):
             return None
 
-    with patch("doc2drill.llm_client.AsyncOpenAI", _FakeClient):
+    with patch("src.core.llm_client.AsyncOpenAI", _FakeClient):
         with pytest.raises(ExternalServiceError) as exc_info:
             await call_llm_structured(
                 "sys",

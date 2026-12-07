@@ -9,12 +9,12 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from api.grading_worker import GradingWorker
-from api.main import app
-from doc2drill.agents.grader import GradingOutput
-from doc2drill.config import get_project_config
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.llm_client import _record_usage
+from src.core.config import get_project_config
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.llm_client import _record_usage
+from src.main import app
+from src.quiz.grader import GradingOutput
+from src.quiz.grading_worker import GradingWorker
 
 
 @pytest.fixture()
@@ -119,7 +119,7 @@ async def test_differentiated_grading_and_review_export(
 
     worker = GradingWorker()
     with patch(
-        "api.grading_worker.grade_attempt",
+        "src.quiz.grading_worker.grade_attempt",
         side_effect=[
             GradingOutput(
                 verdict="incorrect",

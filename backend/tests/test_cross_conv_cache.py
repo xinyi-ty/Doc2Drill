@@ -7,25 +7,25 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from PIL import Image, ImageDraw
 
-from api.models import ChatMessageRequest
-from api.quiz_service import _build_labeled_module_text, _build_targeted_review_text
-from api.routers.chat import send_chat_message
-from doc2drill.agents.generator import GeneratedQuestion
-from doc2drill.agents.planner import (
+from src.chat.router import send_chat_message
+from src.chat.schemas import ChatMessageRequest
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.llm_client import ChatAgentRunResult
+from src.documents.vision import enrich_text_with_vision_descriptions
+from src.planning.agent import (
     ChunkSummaryOutput,
     ModulePlanOutput,
     PlannedModule,
     replan_modules,
     summarize_pending_chunks_for_conversation,
 )
-from doc2drill.agents.reviewer import (
+from src.quiz.generator import GeneratedQuestion
+from src.quiz.reviewer import (
     BatchReviewOutput,
     ReviewItem,
     review_batch_questions,
 )
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.llm_client import ChatAgentRunResult
-from doc2drill.vision import enrich_text_with_vision_descriptions
+from src.quiz.service import _build_labeled_module_text, _build_targeted_review_text
 
 
 def _make_diagram_png() -> bytes:
@@ -74,7 +74,7 @@ async def test_cross_conversation_chunk_summary_cache_survives_delete(
         llm_calls += 1
         return ChunkSummaryOutput(summary="时间片轮转调度核心原理摘要。")
 
-    with patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_structured):
+    with patch("src.planning.agent.call_llm_structured", side_effect=_fake_structured):
         await summarize_pending_chunks_for_conversation(conv1)
         assert llm_calls == 1
 
@@ -142,7 +142,7 @@ async def test_cross_conversation_vision_cache_survives_delete(
         await conn.commit()
 
     mock_vision = AsyncMock(return_value="架构图展示了数据流经边界框的过程。")
-    with patch("doc2drill.vision.call_llm_vision_text", new=mock_vision):
+    with patch("src.documents.vision.call_llm_vision_text", new=mock_vision):
         res1 = await enrich_text_with_vision_descriptions(
             conv1, f"参考图：[图片 id={img1} | 位置=Page 1]"
         )
@@ -211,7 +211,7 @@ async def test_reviewer_prefix_and_deterministic_chunk_ordering() -> None:
         return BatchReviewOutput(reviews=[ReviewItem(index=0, passed=True, rejection_reason="")])
 
     ref_stems = ["TCP 最小首部长度是多少？", "UDP 是否提供拥塞控制？"]
-    with patch("doc2drill.agents.reviewer.call_llm_structured", side_effect=_fake_review):
+    with patch("src.quiz.reviewer.call_llm_structured", side_effect=_fake_review):
         await review_batch_questions("模块A", targeted, [q_reverse], reference_stems=ref_stems)
         await review_batch_questions("模块B", targeted, [q_reverse], reference_stems=ref_stems)
 
@@ -283,7 +283,7 @@ async def test_module_plan_cache_hit_and_bypass(tmp_path: Path) -> None:
             ]
         )
 
-    with patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_plan) as m:
+    with patch("src.planning.agent.call_llm_structured", side_effect=_fake_plan) as m:
         mods1 = await replan_modules(conv1)
         assert m.await_count == 1
         assert temps == [0.0]
@@ -364,7 +364,7 @@ async def test_chat_replan_modules_custom_instruction(tmp_path: Path) -> None:
             ]
         )
 
-    with patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_plan):
+    with patch("src.planning.agent.call_llm_structured", side_effect=_fake_plan):
         await replan_modules(conv1)
         merged = await replan_modules(
             conv1, use_cache=False, custom_instruction="把两个模块合并"
@@ -388,10 +388,10 @@ async def test_chat_replan_modules_custom_instruction(tmp_path: Path) -> None:
 
     with (
         patch(
-            "api.chat_agent_service.call_llm_chat_with_tools",
+            "src.chat.service.call_llm_chat_with_tools",
             side_effect=_fake_chat,
         ),
-        patch("api.chat_tools.spawn_planning", new=AsyncMock(return_value=1)) as sp,
+        patch("src.chat.tools.spawn_planning", new=AsyncMock(return_value=1)) as sp,
     ):
         resp = await send_chat_message(
             conv1, ChatMessageRequest(message="把两个模块合并")

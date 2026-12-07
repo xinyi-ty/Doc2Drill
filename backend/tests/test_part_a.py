@@ -9,21 +9,21 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from api.main import app
-from api.planning_service import _planning_tasks
-from api.quiz_service import _background_tasks
-from doc2drill.agents.generator import GeneratedQuestion
-from doc2drill.agents.grader import GradingOutput
-from doc2drill.agents.planner import (
+from src.core.config import get_project_config
+from src.core.database import get_connection, init_db, set_db_path, utc_now_iso
+from src.core.llm_client import ChatAgentRunResult
+from src.main import app
+from src.planning.agent import (
     ChunkSummaryOutput,
     ModuleAllocation,
     ModulePlanOutput,
     PlannedModule,
     QuizDispatchPlan,
 )
-from doc2drill.config import get_project_config
-from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
-from doc2drill.llm_client import ChatAgentRunResult
+from src.planning.service import _planning_tasks
+from src.quiz.generator import GeneratedQuestion
+from src.quiz.grader import GradingOutput
+from src.quiz.service import _background_tasks
 
 
 @pytest.fixture()
@@ -90,7 +90,7 @@ async def test_document_upload_limits_and_replan(
         )
 
     with patch(
-        "doc2drill.agents.planner.call_llm_structured",
+        "src.planning.agent.call_llm_structured",
         side_effect=_mock_planner,
     ):
         up_res = await client.post(
@@ -134,7 +134,7 @@ async def test_chat_quiz_generation_and_async_grading(
         )
 
     with patch(
-        "doc2drill.agents.planner.call_llm_structured",
+        "src.planning.agent.call_llm_structured",
         side_effect=_mock_planner,
     ):
         up_res = await client.post(
@@ -191,11 +191,11 @@ async def test_chat_quiz_generation_and_async_grading(
 
     with (
         patch(
-            "api.chat_agent_service.call_llm_chat_with_tools",
+            "src.chat.service.call_llm_chat_with_tools",
             side_effect=_fake_chat,
         ),
         patch(
-            "api.quiz_service.generate_module_questions",
+            "src.quiz.service.generate_module_questions",
             new=AsyncMock(return_value=generated_questions),
         ),
     ):
@@ -235,11 +235,11 @@ async def test_chat_quiz_generation_and_async_grading(
     assert sub_res.json()["grading_status"] == "queued"
 
     # Run one grading worker step with mocked Agent 3.
-    from api.grading_worker import GradingWorker
+    from src.quiz.grading_worker import GradingWorker
 
     worker = GradingWorker()
     with patch(
-        "api.grading_worker.grade_attempt",
+        "src.quiz.grading_worker.grade_attempt",
         new=AsyncMock(
             return_value=GradingOutput(
                 verdict="correct", score=100, explanation="回答正确，要点完整。"
@@ -326,7 +326,7 @@ async def test_batch_delete_documents_triggers_single_replan(client, tmp_path: P
             )
         await conn.commit()
 
-    with patch("api.routers.conversations.spawn_planning", new=AsyncMock()) as mock_spawn:
+    with patch("src.planning.service.spawn_planning", new=AsyncMock()) as mock_spawn:
         del_partial = await client.post(
             f"/api/conversations/{conv_id}/documents/batch-delete",
             json={"doc_ids": doc_ids[:2]},
@@ -339,7 +339,7 @@ async def test_batch_delete_documents_triggers_single_replan(client, tmp_path: P
         assert mock_spawn.await_count == 1
         mock_spawn.assert_awaited_once_with(conv_id, plan_study=True, plan_ref=False)
 
-    with patch("api.routers.conversations.spawn_planning", new=AsyncMock()) as mock_spawn_zero:
+    with patch("src.planning.service.spawn_planning", new=AsyncMock()) as mock_spawn_zero:
         del_last = await client.post(
             f"/api/conversations/{conv_id}/documents/batch-delete",
             json={"doc_ids": [doc_ids[2]]},

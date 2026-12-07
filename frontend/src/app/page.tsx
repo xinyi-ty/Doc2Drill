@@ -1,15 +1,15 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { ChatWorkspace } from '@/components/chat/ChatWorkspace'
-import { RightWorkspacePanel } from '@/components/right-panel/RightWorkspacePanel'
-import { SettingsDialog } from '@/components/settings/SettingsDialog'
-import { ConversationSidebar } from '@/components/sidebar/ConversationSidebar'
-import { useConversations } from '@/lib/hooks/use-workspace'
+import { ChatWorkspace } from '@/features/chat'
+import { SettingsDialog } from '@/features/settings'
 import {
+  ConversationSidebar,
   MAX_RIGHT_WIDTH,
+  RightWorkspacePanel,
+  useConversations,
   useWorkspaceStore,
-} from '@/lib/stores/workspace-store'
+} from '@/features/workspace'
 
 const FULLSCREEN_SNAP_THRESHOLD = MAX_RIGHT_WIDTH + 9
 

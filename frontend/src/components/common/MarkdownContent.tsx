@@ -1,11 +1,12 @@
 'use client'
 
 import { Check, Copy } from 'lucide-react'
-import { isValidElement, type ReactNode, useState } from 'react'
+import { isValidElement, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import { useCopyFeedback } from '@/lib/hooks/use-copy-feedback'
 
 interface MarkdownContentProps {
   content: string
@@ -23,17 +24,7 @@ function extractNodeText(node: ReactNode): string {
 }
 
 function CodeBlock({ code, language }: { code: string; language: string }) {
-  const [copied, setCopied] = useState(false)
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(code)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    } catch {
-      // Ignore clipboard failure in restricted contexts.
-    }
-  }
+  const { copied, copy } = useCopyFeedback()
 
   return (
     <div className="my-3 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
@@ -41,7 +32,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
         <span className="font-mono lowercase">{language}</span>
         <button
           type="button"
-          onClick={handleCopy}
+          onClick={() => void copy(code)}
           className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           {copied ? (
