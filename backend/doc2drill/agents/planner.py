@@ -122,8 +122,12 @@ class QuizDispatchPlan(BaseModel):
 class ChatRouteDecision(BaseModel):
     """Structured routing decision for a user message in the conversation."""
 
-    intent: Literal["qa", "delete_document", "generate_quiz"]
-    reply: str = Field(..., min_length=1, description="返回给用户的对话回复文本")
+    intent: Literal["qa", "delete_document", "generate_quiz", "replan_modules"]
+    reply: str = Field(
+        ...,
+        min_length=1,
+        description="返回给用户的对话回复文本（答疑与总结请使用规范 Markdown，如 **加粗**、小标题、列表、代码块或 LaTeX 公式）",
+    )
     target_doc_ids: list[str] = Field(
         default_factory=list,
         description="当 intent 为 delete_document 时需要删除的资料 ID 列表",
@@ -131,6 +135,10 @@ class ChatRouteDecision(BaseModel):
     quiz_plan: Optional[QuizDispatchPlan] = Field(
         None,
         description="当 intent 为 generate_quiz 时的模块题量分配蓝图",
+    )
+    module_adjustment_instruction: Optional[str] = Field(
+        None,
+        description="当 intent 为 replan_modules 时，用户对知识模块划分的具体调整要求",
     )
 
     @model_validator(mode="after")
@@ -339,13 +347,16 @@ async def summarize_document_chunks(document_id: str, filename: str) -> None:
 
 
 def _normalize_module_chunk_assignments(
-    plan_modules: list[PlannedModule], chunks: list[dict[str, Any]]
+    plan_modules: list[PlannedModule],
+    chunks: list[dict[str, Any]],
+    label_to_chunk_id: Optional[dict[str, str]] = None,
 ) -> list[tuple[PlannedModule, list[str]]]:
     """Enforce mutually exclusive, 100%-covering chunk assignments across planned modules."""
     if not chunks:
         return [(mod, []) for mod in plan_modules]
 
     valid_chunk_ids = {str(c["id"]) for c in chunks}
+    label_map = {k.upper(): v for k, v in (label_to_chunk_id or {}).items()}
     chunk_order = {str(c["id"]): idx for idx, c in enumerate(chunks)}
     chunk_chars = {
         str(c["id"]): int(c.get("char_count") or len(str(c.get("content_text") or "")))
@@ -358,7 +369,8 @@ def _normalize_module_chunk_assignments(
     for mod in plan_modules:
         unique_ids: list[str] = []
         for raw_cid in mod.source_chunk_ids:
-            cid = str(raw_cid)
+            token = str(raw_cid).strip().strip("[]").strip()
+            cid = label_map.get(token.upper(), token)
             if cid in valid_chunk_ids and cid not in claimed:
                 claimed.add(cid)
                 unique_ids.append(cid)
@@ -403,7 +415,12 @@ def _normalize_module_chunk_assignments(
     return results
 
 
-async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
+async def replan_modules(
+    conversation_id: str,
+    *,
+    use_cache: bool = True,
+    custom_instruction: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """Stage 2 (Reduce): partition study_material chunks into 2-10 knowledge modules."""
     async with get_connection() as conn:
         doc_cur = await conn.execute(
@@ -438,41 +455,139 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
         )
         chunks = [dict(row) for row in await chunk_cur.fetchall()]
 
+        existing_mods: list[dict[str, Any]] = []
+        if custom_instruction:
+            mod_cur = await conn.execute(
+                """
+                SELECT title, summary, source_chunk_ids
+                FROM knowledge_modules
+                WHERE conversation_id = ?
+                ORDER BY sort_order ASC
+                """,
+                (conversation_id,),
+            )
+            existing_mods = [dict(r) for r in await mod_cur.fetchall()]
+
     valid_doc_ids = {d["id"] for d in docs}
     chunk_to_doc = {c["id"]: c["document_id"] for c in chunks}
+    chunk_idx_by_id = {str(c["id"]): idx for idx, c in enumerate(chunks)}
 
+    chunk_hashes = [
+        _chunk_cache_key(
+            str(c.get("heading_path") or ""), str(c.get("content_text") or "")
+        )
+        for c in chunks
+    ]
+    plan_cache_key = hashlib.sha256("\n".join(chunk_hashes).encode("utf-8")).hexdigest()
+
+    label_to_chunk_id: dict[str, str] = {}
+    chunk_id_to_label: dict[str, str] = {}
     chunk_map_lines = []
-    for c in chunks:
+    for idx, c in enumerate(chunks, start=1):
+        label = f"K{idx}"
+        cid_str = str(c["id"])
+        label_to_chunk_id[label] = cid_str
+        chunk_id_to_label[cid_str] = label
         snippet = c["chunk_summary"] or c["content_text"][:200]
         chunk_map_lines.append(
-            f"- 切片 ID: {c['id']} | 文件: {c['filename']} | "
+            f"- 编号: {label} | 文件: {c['filename']} | "
             f"章节: {c['heading_path'] or '正文'} | 字数: {c['char_count']}\n"
             f"  要点: {snippet}"
         )
 
-    system_prompt = (
-        "你是 DOC2Drill 的主控规划器（Agent 1）。请阅读当前对话下全部学习资料的切片考点地图，"
-        "将相关切片聚类划分为 2~10 个相对独立的知识模块（若只有 1 个切片可划分为 1 个模块）。\n"
-        "必须严格遵守以下三条边界约束：\n"
-        "1. 模块边界互斥：每个切片 ID 原则上只能归属 1 个最核心模块，不要把同一个切片重复塞进多个模块。\n"
-        "2. 100% 全覆盖：清单中的每一个切片 ID 都必须被分配到某个模块，严禁遗漏。\n"
-        "3. 体积尽量均衡：参考每个切片的字数，单模块累计字数尽量控制在 15,000 字以内；超大章节请按子主题拆分。\n"
-        "每个模块必须给出标题、核心知识点摘要，并在 source_chunk_ids 中精确填入归属该模块的切片 ID 列表。"
-    )
-    user_prompt = "以下是全量资料的切片考点地图：\n\n" + "\n".join(chunk_map_lines)
+    plan_modules: Optional[list[PlannedModule]] = None
+    if use_cache and not custom_instruction:
+        async with get_connection() as conn:
+            cache_row = await (
+                await conn.execute(
+                    """
+                    SELECT value_text FROM artifact_cache
+                    WHERE cache_type = 'module_plan' AND content_sha256 = ?
+                    """,
+                    (plan_cache_key,),
+                )
+            ).fetchone()
+        if cache_row and str(cache_row["value_text"] or "").strip():
+            try:
+                cached_items = json.loads(str(cache_row["value_text"]))
+                reconstructed: list[PlannedModule] = []
+                for item in cached_items:
+                    c_indices = [
+                        int(i)
+                        for i in (item.get("chunk_indices") or [])
+                        if isinstance(i, int) and 0 <= i < len(chunks)
+                    ]
+                    reconstructed.append(
+                        PlannedModule(
+                            title=str(item["title"]),
+                            summary=str(item["summary"]),
+                            source_chunk_ids=[str(chunks[i]["id"]) for i in c_indices],
+                        )
+                    )
+                if reconstructed:
+                    plan_modules = reconstructed
+            except Exception as exc:
+                logger.debug(f"Ignoring corrupt module_plan cache entry: {exc}")
 
-    plan = await call_llm_structured(
-        system_prompt,
-        user_prompt,
-        ModulePlanOutput,
-        role="agent1",
-        max_tokens=4096,
-        usage_context={"conversation_id": conversation_id},
-    )
+    if plan_modules is None:
+        if custom_instruction:
+            existing_lines = []
+            for m_idx, em in enumerate(existing_mods, start=1):
+                try:
+                    raw_cids = json.loads(em.get("source_chunk_ids") or "[]")
+                except json.JSONDecodeError:
+                    raw_cids = []
+                labels = [
+                    chunk_id_to_label[str(cid)]
+                    for cid in raw_cids
+                    if str(cid) in chunk_id_to_label
+                ]
+                existing_lines.append(
+                    f"- 原模块 {m_idx}：{em['title']}（摘要：{em['summary']}；切片：{', '.join(labels) or '无'}）"
+                )
+            system_prompt = (
+                "你是 DOC2Drill 的主控规划器（Agent 1）。用户对当前知识模块划分提出了明确调整要求，"
+                "请结合【全量资料的切片考点地图】与【当前已有模块划分】，按【用户调整要求】在已有分块基础上调整优化知识模块（支持 1~10 个模块）。\n"
+                "必须严格遵守以下四条约束：\n"
+                "1. 优先响应用户要求：按用户的拆分、合并、重命名或范围调整意图修改对应模块。\n"
+                "2. 模块边界互斥：每个切片编号（如 K1）原则上只能归属 1 个模块，不可重复。\n"
+                "3. 100% 全覆盖：清单中的每一个切片编号都必须被分配到某个模块，严禁遗漏。\n"
+                "4. 输出精简紧凑：每个模块给出简明标题、100字以内摘要，并在 source_chunk_ids 中填入短编号列表（如 ['K1', 'K2']）。"
+            )
+            user_prompt = (
+                f"【当前已有模块划分】\n{chr(10).join(existing_lines) or '（暂无）'}\n\n"
+                f"【用户调整要求】\n{custom_instruction}\n\n"
+                f"【全量资料的切片考点地图】\n{chr(10).join(chunk_map_lines)}"
+            )
+        else:
+            system_prompt = (
+                "你是 DOC2Drill 的主控规划器（Agent 1）。请阅读当前对话下全部学习资料的切片考点地图，"
+                "将相关切片聚类划分为 2~10 个相对独立的知识模块（若只有 1 个切片可划分为 1 个模块）。\n"
+                "必须严格遵守以下四条约束：\n"
+                "1. 模块边界互斥：每个切片编号（如 K1）原则上只能归属 1 个最核心模块，不要把同一个切片重复塞进多个模块。\n"
+                "2. 100% 全覆盖：清单中的每一个切片编号都必须被分配到某个模块，严禁遗漏。\n"
+                "3. 体积尽量均衡：参考每个切片的字数，单模块累计字数尽量控制在 15,000 字以内；超大章节请按子主题拆分。\n"
+                "4. 输出精简紧凑：每个模块给出简明标题、100字以内摘要，并在 source_chunk_ids 中填入短编号列表（如 ['K1', 'K2']）。"
+            )
+            user_prompt = "以下是全量资料的切片考点地图：\n\n" + "\n".join(chunk_map_lines)
 
-    normalized_modules = _normalize_module_chunk_assignments(plan.modules, chunks)
+        plan = await call_llm_structured(
+            system_prompt,
+            user_prompt,
+            ModulePlanOutput,
+            role="agent1",
+            temperature=0.0,
+            max_tokens=8192,
+            usage_context={"conversation_id": conversation_id},
+        )
+        plan_modules = plan.modules
+
+    normalized_modules = _normalize_module_chunk_assignments(
+        plan_modules, chunks, label_to_chunk_id=label_to_chunk_id
+    )
     now = utc_now_iso()
     saved_modules: list[dict[str, Any]] = []
+    cache_payload: list[dict[str, Any]] = []
     async with get_connection() as conn:
         await conn.execute(
             "DELETE FROM knowledge_modules WHERE conversation_id = ?",
@@ -480,6 +595,17 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
         )
         for idx, (mod, filtered_chunk_ids) in enumerate(normalized_modules):
             mod_id = str(uuid.uuid4())
+            cache_payload.append(
+                {
+                    "title": mod.title,
+                    "summary": mod.summary,
+                    "chunk_indices": [
+                        chunk_idx_by_id[cid]
+                        for cid in filtered_chunk_ids
+                        if cid in chunk_idx_by_id
+                    ],
+                }
+            )
 
             derived_doc_ids = list(
                 dict.fromkeys(
@@ -520,6 +646,21 @@ async def replan_modules(conversation_id: str) -> list[dict[str, Any]]:
                     "sort_order": idx,
                     "created_at": now,
                 }
+            )
+        if not custom_instruction and cache_payload:
+            await conn.execute(
+                """
+                INSERT INTO artifact_cache (cache_type, content_sha256, value_text, created_at, updated_at)
+                VALUES ('module_plan', ?, ?, ?, ?)
+                ON CONFLICT(cache_type, content_sha256)
+                DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at
+                """,
+                (
+                    plan_cache_key,
+                    json.dumps(cache_payload, ensure_ascii=False),
+                    now,
+                    now,
+                ),
             )
         await conn.commit()
 
@@ -777,14 +918,15 @@ async def route_chat_message(
         return (
             "你是 DOC2Drill 的主 Agent（Agent 1），兼任资料答疑助手、资料管理员与出题调度器。\n"
             "根据用户输入与当前资料库状态，判断意图并严格输出 JSON：\n"
-            "1. intent = 'qa'：用户询问知识点、要求总结、上传图片提问或普通交流。请结合当前知识模块、检索到的原文切片（含【关联图片视觉精解】）以及用户上传的图片认真回答；严禁在回复中直接输出内部 `[图片 id=...]` 占位标记。\n"
+            "1. intent = 'qa'：用户询问知识点、要求总结、上传图片提问或普通交流。请结合当前知识模块、检索到的原文切片（含【关联图片视觉精解】）以及用户上传的图片认真回答，并使用清晰的 Markdown 格式组织内容（使用 ### 小标题、**加粗** 突出核心概念与关键术语、项目符号或编号列表，以及必要的表格/代码块/$...$ 或 $$...$$ 数学公式）；严禁在回复中直接输出内部 `[图片 id=...]` 占位标记。\n"
             "2. intent = 'delete_document'：用户明确要求删除某份已上传的资料或参考题库文件。在 target_doc_ids 中填入匹配到的资料 ID。\n"
             "3. intent = 'generate_quiz'：用户要求出题/生成练习题/自适应强化补题。必须满足：\n"
             "   - 若当前没有学习资料或知识模块，不可强行出题，应改为 intent = 'qa' 并提示先上传学习资料。\n"
             f"   - 单次总题量支持 1~{max_q} 题（默认 10~50 题，若用户指定了 50~200 题则按用户要求分配）。\n"
             "   - 支持题型：single_choice（单选）、multiple_choice（多选）、fill_blank（填空）、short_answer（简答）。\n"
             "   - allocations 中的 module_id 必须严格使用下方提供的真实模块 ID。\n"
-            "   - 若存在学习薄弱点画像且用户要求针对薄弱点出题/自适应巩固，请按建议权重提高低正确率模块的题量占比，并在 focus 中点明高频薄弱考点以生成变式题，同时对已熟练掌握模块降频或提升难度。\n\n"
+            "   - 若存在学习薄弱点画像且用户要求针对薄弱点出题/自适应巩固，请按建议权重提高低正确率模块的题量占比，并在 focus 中点明高频薄弱考点以生成变式题，同时对已熟练掌握模块降频或提升难度。\n"
+            "4. intent = 'replan_modules'：用户对当前知识模块划分不满意，明确要求按自己的要求重新调整、合并、拆分或重命名模块（如“把某章拆成两个模块”、“精简成4个模块”、“按自己的方式重新划分”）。在 module_adjustment_instruction 中清晰概括调整要求；若当前没有学习资料，改为 intent = 'qa' 并提示先上传资料。\n\n"
             f"【已上传文件清单】\n{chr(10).join(doc_summary_lines) or '（暂无文件）'}\n\n"
             f"【当前知识模块分批】\n{chr(10).join(module_lines) or '（暂无模块）'}\n\n"
             f"【早期对话摘要】\n{summary_text or '（暂无）'}"

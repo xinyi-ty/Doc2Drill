@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from typing import Optional
 
 from loguru import logger
 
@@ -34,6 +35,8 @@ async def _run_background_planning(
     *,
     plan_study: bool,
     plan_ref: bool,
+    use_module_cache: bool = True,
+    custom_instruction: Optional[str] = None,
 ) -> None:
     lock = _conv_locks[conversation_id]
     async with lock:
@@ -49,7 +52,11 @@ async def _run_background_planning(
                 await summarize_pending_chunks_for_conversation(conversation_id)
                 if not await _is_version_current(conversation_id, target_version):
                     return
-                modules = await replan_modules(conversation_id)
+                modules = await replan_modules(
+                    conversation_id,
+                    use_cache=use_module_cache,
+                    custom_instruction=custom_instruction,
+                )
                 next_status = "ready" if modules else "idle"
             else:
                 next_status = "ready"
@@ -94,7 +101,12 @@ async def _run_background_planning(
 
 
 async def spawn_planning(
-    conversation_id: str, *, plan_study: bool, plan_ref: bool
+    conversation_id: str,
+    *,
+    plan_study: bool,
+    plan_ref: bool,
+    use_module_cache: bool = True,
+    custom_instruction: Optional[str] = None,
 ) -> int:
     """Increment planning_version, mark conversation as planning, and spawn background task."""
     now = utc_now_iso()
@@ -121,7 +133,12 @@ async def spawn_planning(
     version = int(row["planning_version"]) if row else 1
     task = asyncio.create_task(
         _run_background_planning(
-            conversation_id, version, plan_study=plan_study, plan_ref=plan_ref
+            conversation_id,
+            version,
+            plan_study=plan_study,
+            plan_ref=plan_ref,
+            use_module_cache=use_module_cache,
+            custom_instruction=custom_instruction,
         )
     )
     _planning_tasks.add(task)

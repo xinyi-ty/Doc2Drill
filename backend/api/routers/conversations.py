@@ -612,7 +612,9 @@ async def trigger_replan(conversation_id: str) -> dict[str, str]:
     try:
         await _ensure_conversation_exists(conversation_id)
         await get_llm_config("agent1")
-        await spawn_planning(conversation_id, plan_study=True, plan_ref=False)
+        await spawn_planning(
+            conversation_id, plan_study=True, plan_ref=False, use_module_cache=False
+        )
         return {"planning_status": "planning"}
     except HTTPException:
         raise

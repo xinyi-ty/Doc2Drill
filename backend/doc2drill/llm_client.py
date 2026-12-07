@@ -271,8 +271,29 @@ async def call_llm_structured(
                 exc_cls, msg = classify_error(exc)
                 raise exc_cls(msg) from exc
 
-            raw = response.choices[0].message.content or ""
+            choice = response.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            raw = choice.message.content or ""
             cleaned = clean_thinking_content(raw)
+            if not cleaned:
+                last_error = (
+                    f"模型输出因达到 max_tokens={max_tokens} 上限被截断，未产出完整 JSON"
+                    if finish_reason == "length"
+                    else "模型返回空内容，未产出合法 JSON"
+                )
+                if attempt >= max_retries:
+                    break
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{last_error}。请大幅精简内部思考过程并压缩文本字段长度，"
+                            "直接输出完整且合法的 JSON 对象。"
+                        ),
+                    }
+                )
+                continue
+
             try:
                 data = json.loads(cleaned)
                 return schema_model.model_validate(data)

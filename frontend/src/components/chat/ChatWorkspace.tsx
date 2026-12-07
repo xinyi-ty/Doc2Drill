@@ -30,7 +30,7 @@ import {
   useUploadDocuments,
 } from '@/lib/hooks/use-workspace'
 import { useWorkspaceStore } from '@/lib/stores/workspace-store'
-import type { ContextUsage, DocumentRole } from '@/lib/types/api'
+import type { ContextUsage, DocumentRole, MessageItem } from '@/lib/types/api'
 
 interface ChatWorkspaceProps {
   conversationId: string | null
@@ -44,6 +44,15 @@ interface PendingChatImage {
   id: string
   name: string
   dataUrl: string
+}
+
+interface PendingChatTurn {
+  id: string
+  conversationId: string
+  content: string
+  imageUrls: string[]
+  createdAt: string
+  persistedUserMsgId?: string
 }
 
 function readImageAsDataUrl(file: File): Promise<string> {
@@ -237,6 +246,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   const [isDragOver, setIsDragOver] = useState(false)
   const [pendingDropFiles, setPendingDropFiles] = useState<File[] | null>(null)
   const [pendingImages, setPendingImages] = useState<PendingChatImage[]>([])
+  const [pendingTurn, setPendingTurn] = useState<PendingChatTurn | null>(null)
 
   const dragCounterRef = useRef(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -244,10 +254,6 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   const refFileInputRef = useRef<HTMLInputElement>(null)
   const chatImageInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [detail?.messages.length])
 
   useEffect(() => {
     const el = textareaRef.current
@@ -341,16 +347,50 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     ) {
       return
     }
-    const imagesToSend = pendingImages.map((img) => img.dataUrl)
+    const submittedImages = pendingImages
+    const imagesToSend = submittedImages.map((img) => img.dataUrl)
     setInput('')
     setPendingImages([])
     const fallbackTitle = text ? text.slice(0, 24) : '图片提问'
-    const targetId = await ensureConversationId(fallbackTitle)
-    sendMessage.mutate({
-      message: text,
-      images: imagesToSend,
-      targetConversationId: targetId,
+    let targetId: string
+    const restoreComposer = () => {
+      setInput((prev) => (prev ? prev : text))
+      setPendingImages((prev) => (prev.length > 0 ? prev : submittedImages))
+    }
+    try {
+      targetId = await ensureConversationId(fallbackTitle)
+    } catch {
+      restoreComposer()
+      return
+    }
+    const tempId = `pending-${Date.now()}`
+    setPendingTurn({
+      id: tempId,
+      conversationId: targetId,
+      content: text,
+      imageUrls: imagesToSend,
+      createdAt: new Date().toISOString(),
     })
+    sendMessage.mutate(
+      {
+        message: text,
+        images: imagesToSend,
+        targetConversationId: targetId,
+      },
+      {
+        onSuccess: (data) => {
+          setPendingTurn((prev) =>
+            prev?.id === tempId
+              ? { ...prev, persistedUserMsgId: data.user_message.id }
+              : prev
+          )
+        },
+        onError: () => {
+          setPendingTurn((prev) => (prev?.id === tempId ? null : prev))
+          restoreComposer()
+        },
+      }
+    )
   }
 
   const uploadSelectedFiles = async (selected: File[], docRole: DocumentRole) => {
@@ -437,6 +477,41 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     input.trim().length > 0 || pendingImages.length > 0
   const isBusy =
     isPlanning || uploadDocs.isPending || sendMessage.isPending || isCreatingPending
+
+  const serverMessages = detail?.messages ?? []
+  const shouldShowPendingTurn =
+    pendingTurn !== null &&
+    pendingTurn.conversationId === conversationId &&
+    (!pendingTurn.persistedUserMsgId ||
+      !serverMessages.some((m) => m.id === pendingTurn.persistedUserMsgId))
+  const visibleMessages: MessageItem[] = shouldShowPendingTurn
+    ? [
+        ...serverMessages,
+        {
+          id: pendingTurn.id,
+          conversation_id: pendingTurn.conversationId,
+          role: 'user',
+          content: pendingTurn.content,
+          message_type: 'text',
+          quiz_set_id: null,
+          image_urls: pendingTurn.imageUrls,
+          created_at: pendingTurn.createdAt,
+        },
+      ]
+    : serverMessages
+
+  useEffect(() => {
+    if (
+      pendingTurn?.persistedUserMsgId &&
+      serverMessages.some((m) => m.id === pendingTurn.persistedUserMsgId)
+    ) {
+      setPendingTurn(null)
+    }
+  }, [pendingTurn, serverMessages])
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [visibleMessages.length, isBusy])
 
   const composerCard = (
     <div className="mx-auto w-full max-w-3xl rounded-[24px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 pt-2.5 pb-2 shadow-[0_2px_16px_rgba(0,0,0,0.045)]">
@@ -614,8 +689,8 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
         </div>
       )}
 
-      {/* Codex 风格无分割线微虚化顶部栏（错题本纯图标 + 资料与模块纯图标） */}
-      <header className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-12 items-center justify-between gap-3 bg-gradient-to-b from-[var(--bg-canvas)] via-[var(--bg-canvas)]/90 to-transparent px-4 backdrop-blur-[4px]">
+      {/* Codex 风格无分割线柔和渐变顶部栏（纯透明度渐隐，避免高斯模糊糊字） */}
+      <header className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-14 items-start justify-between gap-3 bg-gradient-to-b from-[var(--bg-canvas)] from-45% via-[var(--bg-canvas)]/65 via-75% to-transparent px-4 pt-2.5">
         <div className="pointer-events-auto flex min-w-0 items-center gap-2">
           {isSidebarCollapsed && (
             <button
@@ -688,12 +763,12 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           {/* 滚动条直通到底的主画布（底部悬浮输入框不打断滚动轨道） */}
           <div className="flex-1 overflow-y-auto px-4 pt-14 pb-28">
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
-              {isLoading ? (
+              {isLoading && visibleMessages.length === 0 ? (
                 <div className="flex items-center justify-center py-12 text-sm text-[var(--text-secondary)]">
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   正在加载对话记录...
                 </div>
-              ) : detail && detail.messages.length === 0 ? (
+              ) : visibleMessages.length === 0 ? (
                 <div className="py-20 text-center">
                   <p className="text-lg font-medium text-[var(--text-primary)]">
                     我们要干什么？
@@ -703,7 +778,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                   </p>
                 </div>
               ) : (
-                detail?.messages.map((msg) => {
+                visibleMessages.map((msg) => {
                   const isUser = msg.role === 'user'
                   const quizSet = msg.quiz_set_id
                     ? quizSetMap.get(msg.quiz_set_id)

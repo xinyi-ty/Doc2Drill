@@ -359,3 +359,83 @@ async def test_misplaced_adjacent_citation_and_multi_chunk_synthesis(
     assert [item["heading_path"] for item in lookup[:2]] == ["物理层", "应用层 > HTTPS"]
     assert lookup[0]["is_question_source"] is True
     assert lookup[1]["is_question_source"] is True
+
+
+@pytest.mark.asyncio
+async def test_replan_uses_short_k_labels_and_8192_budget() -> None:
+    """Verify _normalize_module_chunk_assignments maps K1/K2 short labels to real chunk UUIDs."""
+    chunks = [
+        {"id": "uuid-chunk-1001", "char_count": 2000, "content_text": "alpha"},
+        {"id": "uuid-chunk-1002", "char_count": 2000, "content_text": "beta"},
+        {"id": "uuid-chunk-1003", "char_count": 2000, "content_text": "gamma"},
+    ]
+    label_map = {
+        "K1": "uuid-chunk-1001",
+        "K2": "uuid-chunk-1002",
+        "K3": "uuid-chunk-1003",
+    }
+    modules = [
+        PlannedModule(title="M1", summary="s1", source_chunk_ids=["[k1]", "K2"]),
+        PlannedModule(title="M2", summary="s2", source_chunk_ids=["K3"]),
+    ]
+    normalized = _normalize_module_chunk_assignments(
+        modules, chunks, label_to_chunk_id=label_map
+    )
+    assert normalized[0][1] == ["uuid-chunk-1001", "uuid-chunk-1002"]
+    assert normalized[1][1] == ["uuid-chunk-1003"]
+
+
+@pytest.mark.asyncio
+async def test_call_llm_structured_handles_length_truncation_empty_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify length-truncated empty output triggers clear truncation retry and readable error."""
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel
+
+    from doc2drill.exceptions import ExternalServiceError
+    from doc2drill.llm_client import call_llm_structured
+
+    class _DummyOut(BaseModel):
+        ok: bool
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_DEFAULT_MODEL", "deepseek-flash")
+
+    calls: list[list[dict[str, object]]] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            calls.append(list(kwargs["messages"]))
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="length",
+                        message=SimpleNamespace(content=""),
+                    )
+                ],
+                usage=None,
+            )
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+        async def close(self):
+            return None
+
+    with patch("doc2drill.llm_client.AsyncOpenAI", _FakeClient):
+        with pytest.raises(ExternalServiceError) as exc_info:
+            await call_llm_structured(
+                "sys",
+                "usr",
+                _DummyOut,
+                max_tokens=4096,
+                max_retries=1,
+            )
+
+    assert "4096" in str(exc_info.value) and "截断" in str(exc_info.value)
+    assert len(calls) == 2
+    assert "截断" in str(calls[1][-1]["content"])

@@ -111,6 +111,16 @@ body {
   margin: 0.6em 0;
 }
 
+.md-body strong,
+.md-body b {
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.md-body em {
+  font-style: italic;
+}
+
 .md-body h1,
 .md-body h2,
 .md-body h3,

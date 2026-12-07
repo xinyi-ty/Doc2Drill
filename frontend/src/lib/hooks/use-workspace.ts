@@ -9,7 +9,7 @@ import {
   settingsApi,
 } from '@/lib/api/endpoints'
 import { QUERY_KEYS } from '@/lib/api/query-keys'
-import type { DocumentRole } from '@/lib/types/api'
+import type { ConversationDetail, DocumentRole } from '@/lib/types/api'
 
 export function useSettings() {
   return useQuery({
@@ -218,9 +218,38 @@ export function useSendChatMessage(conversationId: string | null) {
         toast.info('对话达到上下文阈值，已自动压缩早期历史')
       }
       if (id) {
-        queryClient.invalidateQueries({
-          queryKey: QUERY_KEYS.conversationDetail(id),
+        const detailKey = QUERY_KEYS.conversationDetail(id)
+        queryClient.setQueryData<ConversationDetail>(detailKey, (old) => {
+          if (!old) return old
+          const existingIds = new Set(old.messages.map((m) => m.id))
+          const nextMessages = [...old.messages]
+          if (!existingIds.has(data.user_message.id)) {
+            nextMessages.push(data.user_message)
+          }
+          if (!existingIds.has(data.assistant_message.id)) {
+            nextMessages.push(data.assistant_message)
+          }
+          const nextQuizSets = data.quiz_set
+            ? [
+                ...old.quiz_sets.filter((qs) => qs.id !== data.quiz_set!.id),
+                data.quiz_set,
+              ]
+            : old.quiz_sets
+          return {
+            ...old,
+            conversation: {
+              ...old.conversation,
+              planning_status: data.planning_status,
+            },
+            modules: data.modules,
+            documents: data.documents,
+            reference_profile: data.reference_profile,
+            context_usage: data.context_usage ?? old.context_usage,
+            messages: nextMessages,
+            quiz_sets: nextQuizSets,
+          }
         })
+        queryClient.invalidateQueries({ queryKey: detailKey })
         queryClient.invalidateQueries({ queryKey: QUERY_KEYS.conversations })
       }
     },

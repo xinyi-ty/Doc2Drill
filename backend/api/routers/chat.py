@@ -132,6 +132,21 @@ async def send_chat_message(
                     plan_ref=("reference_bank" in deleted_roles),
                 )
 
+        if decision.intent == "replan_modules":
+            if conv_row["planning_status"] == "planning":
+                decision.intent = "qa"
+                decision.reply = "当前资料的知识模块正在后台规划整理中，请等待顶部状态栏规划完成后再调整模块。"
+            else:
+                await spawn_planning(
+                    conversation_id,
+                    plan_study=True,
+                    plan_ref=False,
+                    use_module_cache=False,
+                    custom_instruction=(
+                        decision.module_adjustment_instruction or user_text
+                    ).strip(),
+                )
+
         if decision.intent == "generate_quiz" and conv_row["planning_status"] == "planning":
             decision.intent = "qa"
             decision.quiz_plan = None
