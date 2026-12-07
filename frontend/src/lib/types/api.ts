@@ -67,6 +67,17 @@ export interface ReferenceProfile {
   updated_at: string
 }
 
+export interface ToolTraceStep {
+  id: string
+  tool: string
+  label: string
+  detail?: string
+  summary?: string
+  ok?: boolean
+  latency_ms?: number
+  status?: 'running' | 'done' | 'error'
+}
+
 export interface MessageItem {
   id: string
   conversation_id: string
@@ -75,6 +86,7 @@ export interface MessageItem {
   message_type: 'text' | 'quiz_card'
   quiz_set_id: string | null
   image_urls?: string[]
+  tool_trace?: ToolTraceStep[]
   created_at: string
 }
 

@@ -1,5 +1,6 @@
 'use client'
 
+import { useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUp,
   BookMarked,
@@ -13,10 +14,12 @@ import {
   PanelRight,
   Plus,
   RefreshCw,
+  Square,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { ToolTraceTimeline } from '@/components/chat/ToolTraceTimeline'
 import { MarkdownContent } from '@/components/common/MarkdownContent'
 import { QuizSetBadgeIcon } from '@/components/common/QuizSetBadgeIcon'
 import { CostReviewModal } from '@/components/review/CostReviewModal'
@@ -26,11 +29,11 @@ import {
   useConversationUsage,
   useCreateConversation,
   useResumeQuizSet,
-  useSendChatMessage,
   useUploadDocuments,
 } from '@/lib/hooks/use-workspace'
+import { useChatStreamStore } from '@/lib/stores/chat-stream-store'
 import { useWorkspaceStore } from '@/lib/stores/workspace-store'
-import type { ContextUsage, DocumentRole, MessageItem } from '@/lib/types/api'
+import type { ContextUsage, DocumentRole } from '@/lib/types/api'
 
 interface ChatWorkspaceProps {
   conversationId: string | null
@@ -44,15 +47,6 @@ interface PendingChatImage {
   id: string
   name: string
   dataUrl: string
-}
-
-interface PendingChatTurn {
-  id: string
-  conversationId: string
-  content: string
-  imageUrls: string[]
-  createdAt: string
-  persistedUserMsgId?: string
 }
 
 function readImageAsDataUrl(file: File): Promise<string> {
@@ -222,12 +216,17 @@ function CacheRingButton({
 }
 
 export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
+  const queryClient = useQueryClient()
   const { data: detail, isLoading } = useConversationDetail(conversationId)
   const { data: usageData } = useConversationUsage(conversationId)
   const createConv = useCreateConversation()
   const uploadDocs = useUploadDocuments(conversationId)
-  const sendMessage = useSendChatMessage(conversationId)
   const resumeQuiz = useResumeQuizSet(conversationId)
+  const activeStream = useChatStreamStore((s) =>
+    conversationId ? s.streams[conversationId] ?? null : null
+  )
+  const startStream = useChatStreamStore((s) => s.startStream)
+  const abortStream = useChatStreamStore((s) => s.abortStream)
 
   const {
     activeRightTabId,
@@ -246,13 +245,14 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   const [isDragOver, setIsDragOver] = useState(false)
   const [pendingDropFiles, setPendingDropFiles] = useState<File[] | null>(null)
   const [pendingImages, setPendingImages] = useState<PendingChatImage[]>([])
-  const [pendingTurn, setPendingTurn] = useState<PendingChatTurn | null>(null)
 
   const dragCounterRef = useRef(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const studyFileInputRef = useRef<HTMLInputElement>(null)
   const refFileInputRef = useRef<HTMLInputElement>(null)
   const chatImageInputRef = useRef<HTMLInputElement>(null)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const isNearBottomRef = useRef(true)
   const bottomRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -342,7 +342,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
     if (
       (!text && pendingImages.length === 0) ||
       isPlanning ||
-      sendMessage.isPending ||
+      isStreaming ||
       isCreatingPending
     ) {
       return
@@ -363,34 +363,14 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
       restoreComposer()
       return
     }
-    const tempId = `pending-${Date.now()}`
-    setPendingTurn({
-      id: tempId,
+    isNearBottomRef.current = true
+    void startStream({
       conversationId: targetId,
-      content: text,
-      imageUrls: imagesToSend,
-      createdAt: new Date().toISOString(),
+      message: text,
+      images: imagesToSend,
+      queryClient,
+      onErrorRestore: restoreComposer,
     })
-    sendMessage.mutate(
-      {
-        message: text,
-        images: imagesToSend,
-        targetConversationId: targetId,
-      },
-      {
-        onSuccess: (data) => {
-          setPendingTurn((prev) =>
-            prev?.id === tempId
-              ? { ...prev, persistedUserMsgId: data.user_message.id }
-              : prev
-          )
-        },
-        onError: () => {
-          setPendingTurn((prev) => (prev?.id === tempId ? null : prev))
-          restoreComposer()
-        },
-      }
-    )
   }
 
   const uploadSelectedFiles = async (selected: File[], docRole: DocumentRole) => {
@@ -473,45 +453,34 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
   )
 
   const isPlanning = detail?.conversation.planning_status === 'planning'
+  const isStreaming = activeStream !== null
   const hasComposerContent =
     input.trim().length > 0 || pendingImages.length > 0
   const isBusy =
-    isPlanning || uploadDocs.isPending || sendMessage.isPending || isCreatingPending
+    isPlanning || uploadDocs.isPending || isStreaming || isCreatingPending
 
   const serverMessages = detail?.messages ?? []
-  const shouldShowPendingTurn =
-    pendingTurn !== null &&
-    pendingTurn.conversationId === conversationId &&
-    (!pendingTurn.persistedUserMsgId ||
-      !serverMessages.some((m) => m.id === pendingTurn.persistedUserMsgId))
-  const visibleMessages: MessageItem[] = shouldShowPendingTurn
-    ? [
-        ...serverMessages,
-        {
-          id: pendingTurn.id,
-          conversation_id: pendingTurn.conversationId,
-          role: 'user',
-          content: pendingTurn.content,
-          message_type: 'text',
-          quiz_set_id: null,
-          image_urls: pendingTurn.imageUrls,
-          created_at: pendingTurn.createdAt,
-        },
-      ]
-    : serverMessages
 
   useEffect(() => {
-    if (
-      pendingTurn?.persistedUserMsgId &&
-      serverMessages.some((m) => m.id === pendingTurn.persistedUserMsgId)
-    ) {
-      setPendingTurn(null)
+    if (isNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' })
     }
-  }, [pendingTurn, serverMessages])
+  }, [
+    serverMessages.length,
+    activeStream?.tempUserMsgId,
+    activeStream?.steps.length,
+    activeStream?.streamingContent,
+    isPlanning,
+    uploadDocs.isPending,
+    isStreaming,
+  ])
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [visibleMessages.length, isBusy])
+  const handleScrollMessages = () => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    isNearBottomRef.current = distance < 120
+  }
 
   const composerCard = (
     <div className="mx-auto w-full max-w-3xl rounded-[24px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 pt-2.5 pb-2 shadow-[0_2px_16px_rgba(0,0,0,0.045)]">
@@ -623,7 +592,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           <button
             type="button"
             onClick={() => chatImageInputRef.current?.click()}
-            disabled={isPlanning || sendMessage.isPending || isCreatingPending}
+            disabled={isPlanning || isStreaming || isCreatingPending}
             title={
               isPlanning
                 ? '正在后台规划资料，完成后可继续提问'
@@ -647,17 +616,31 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
           )}
           <button
             type="button"
-            onClick={handleSend}
-            disabled={!hasComposerContent || isBusy}
-            aria-label="发送消息"
-            title={isPlanning ? '正在后台规划资料，请稍候...' : '发送 (Enter)'}
+            onClick={
+              isStreaming
+                ? () => conversationId && abortStream(conversationId)
+                : handleSend
+            }
+            disabled={isStreaming ? false : !hasComposerContent || isBusy}
+            aria-label={isStreaming ? '停止生成' : '发送消息'}
+            title={
+              isStreaming
+                ? '停止生成'
+                : isPlanning
+                  ? '正在后台规划资料，请稍候...'
+                  : '发送 (Enter)'
+            }
             className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed ${
-              hasComposerContent && !isBusy
+              isStreaming || (hasComposerContent && !isBusy)
                 ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)]'
                 : 'bg-[var(--bg-active)] text-[var(--text-muted)]'
             }`}
           >
-            <ArrowUp className="h-3.5 w-3.5" />
+            {isStreaming ? (
+              <Square className="h-3 w-3 fill-current" />
+            ) : (
+              <ArrowUp className="h-3.5 w-3.5" />
+            )}
           </button>
         </div>
       </div>
@@ -761,14 +744,18 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
       ) : (
         <>
           {/* 滚动条直通到底的主画布（底部悬浮输入框不打断滚动轨道） */}
-          <div className="flex-1 overflow-y-auto px-4 pt-14 pb-28">
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleScrollMessages}
+            className="flex-1 overflow-y-auto px-4 pt-14 pb-28"
+          >
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
-              {isLoading && visibleMessages.length === 0 ? (
+              {isLoading && serverMessages.length === 0 && !activeStream ? (
                 <div className="flex items-center justify-center py-12 text-sm text-[var(--text-secondary)]">
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   正在加载对话记录...
                 </div>
-              ) : visibleMessages.length === 0 ? (
+              ) : serverMessages.length === 0 && !activeStream ? (
                 <div className="py-20 text-center">
                   <p className="text-lg font-medium text-[var(--text-primary)]">
                     我们要干什么？
@@ -778,7 +765,7 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                   </p>
                 </div>
               ) : (
-                visibleMessages.map((msg) => {
+                serverMessages.map((msg) => {
                   const isUser = msg.role === 'user'
                   const quizSet = msg.quiz_set_id
                     ? quizSetMap.get(msg.quiz_set_id)
@@ -829,6 +816,9 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                               </a>
                             ))}
                           </div>
+                        )}
+                        {!isUser && msg.tool_trace && msg.tool_trace.length > 0 && (
+                          <ToolTraceTimeline steps={msg.tool_trace} isLive={false} />
                         )}
                         {msg.content.trim().length > 0 && (
                           <MarkdownContent content={msg.content} />
@@ -917,13 +907,73 @@ export function ChatWorkspace({ conversationId }: ChatWorkspaceProps) {
                 })
               )}
 
-              {isBusy && (
+              {activeStream && (
+                <>
+                  <div className="flex justify-end">
+                    <div className="max-w-[82%] rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--text-primary)]">
+                      {activeStream.userImages.length > 0 && (
+                        <div
+                          className={`flex flex-wrap gap-2 ${
+                            activeStream.userContent.trim().length > 0 ? 'mb-2' : ''
+                          }`}
+                        >
+                          {activeStream.userImages.map((imgUrl, idx) => (
+                            <div
+                              key={`${activeStream.tempUserMsgId}-img-${idx}`}
+                              className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={imgUrl}
+                                alt={`上传图片 ${idx + 1}`}
+                                className="max-h-48 max-w-[240px] object-contain"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {activeStream.userContent.trim().length > 0 && (
+                        <MarkdownContent content={activeStream.userContent} />
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex justify-start">
+                    <div className="w-full text-sm leading-relaxed text-[var(--text-primary)]">
+                      <ToolTraceTimeline
+                        steps={activeStream.steps}
+                        statusLabel={activeStream.statusLabel}
+                        isLive={true}
+                      />
+                      {activeStream.streamingContent.length > 0 ? (
+                        <div>
+                          <MarkdownContent content={activeStream.streamingContent} />
+                          <span
+                            aria-hidden="true"
+                            className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-[var(--text-muted)] align-middle"
+                          />
+                        </div>
+                      ) : (
+                        activeStream.steps.length === 0 &&
+                        !activeStream.statusLabel && (
+                          <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-primary)]" />
+                            <span>正在思考...</span>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {(isPlanning || uploadDocs.isPending) && (
                 <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-primary)]" />
                   <span>
                     {uploadDocs.isPending
                       ? '正在解析文件并由 Agent 1 进行模块规划...'
-                      : '正在思考...'}
+                      : '正在后台规划知识模块...'}
                   </span>
                 </div>
               )}

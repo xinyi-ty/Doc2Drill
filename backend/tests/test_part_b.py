@@ -1,6 +1,7 @@
 """Part B tests for chunking, deduplication, reference bank, batching, and resume."""
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -12,7 +13,6 @@ from api.planning_service import _planning_tasks
 from api.quiz_service import _background_tasks
 from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.planner import (
-    ChatRouteDecision,
     ChunkSummaryOutput,
     ModuleAllocation,
     ModulePlanOutput,
@@ -23,6 +23,7 @@ from doc2drill.agents.planner import (
 from doc2drill.config import get_project_config
 from doc2drill.database import init_db, set_db_path
 from doc2drill.dedup import find_duplicate_indices, retrieve_top_chunks
+from doc2drill.llm_client import ChatAgentRunResult
 from doc2drill.parsers import chunk_document
 
 
@@ -114,20 +115,29 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
         assert detail_ref["reference_profile"]["style_summary"] == "偏重概念辨析与数字细节"
 
     # Dispatch 10 questions (splits into 2 batches since batch_size=8).
-    decision = ChatRouteDecision(
-        intent="generate_quiz",
-        reply="已规划 10 道题，分批生成中。",
-        quiz_plan=QuizDispatchPlan(
-            title="网络大测",
-            allocations=[
-                ModuleAllocation(
-                    module_id=module_id,
-                    module_title="传输层",
-                    single_choice=10,
-                )
-            ],
-        ),
+    quiz_plan = QuizDispatchPlan(
+        title="网络大测",
+        allocations=[
+            ModuleAllocation(
+                module_id=module_id,
+                module_title="传输层",
+                single_choice=10,
+            )
+        ],
     )
+
+    async def _fake_chat(system_prompt: str, user_prompt: str, **kwargs):
+        registry = kwargs["registry"]
+        tool_ctx = kwargs["tool_context"]
+        _, ok = await registry.execute(
+            "dispatch_quiz_generation",
+            json.dumps(quiz_plan.model_dump(), ensure_ascii=False),
+            tool_ctx,
+        )
+        assert ok is True
+        return ChatAgentRunResult(
+            reply="已规划 10 道题，分批生成中。", used_tools=True
+        )
 
     distinct_topics = [
         "TCP 三次握手建立连接",
@@ -161,7 +171,10 @@ async def test_reference_bank_and_batched_resume(client: AsyncClient) -> None:
         ]
 
     with (
-        patch("api.routers.chat.route_chat_message", new=AsyncMock(return_value=decision)),
+        patch(
+            "api.chat_agent_service.call_llm_chat_with_tools",
+            side_effect=_fake_chat,
+        ),
         patch("api.quiz_service.generate_module_questions", side_effect=_mock_gen),
         patch("api.quiz_service.asyncio.sleep", new=AsyncMock()),
     ):

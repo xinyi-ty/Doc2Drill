@@ -19,13 +19,13 @@ from pptx.util import Inches
 from api.main import app
 from api.planning_service import _planning_tasks
 from doc2drill.agents.planner import (
-    ChatRouteDecision,
     ChunkSummaryOutput,
     ModulePlanOutput,
     PlannedModule,
 )
 from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
 from doc2drill.exceptions import InvalidInputError
+from doc2drill.llm_client import ChatAgentRunResult
 from doc2drill.parsers import (
     _has_potential_text_strokes,
     _safe_shape_type,
@@ -230,26 +230,42 @@ async def test_chat_qa_shares_vision_cache_and_accepts_uploaded_images(
         await conn.commit()
 
     mock_vision = AsyncMock(return_value="该图展示了客户端与服务端的三次握手序列。")
-    captured_structured_calls: list[dict[str, object]] = []
+    captured_chat_calls: list[dict[str, object]] = []
 
-    async def _fake_structured(system_prompt, user_prompt, schema_model, **kwargs):
-        captured_structured_calls.append({"user_prompt": user_prompt, "images": kwargs.get("images")})
-        return ChatRouteDecision(intent="qa", reply="已根据图片为您解析。")
+    async def _fake_chat(system_prompt, user_prompt, **kwargs):
+        tool_out = ""
+        if not kwargs.get("images"):
+            registry = kwargs["registry"]
+            tool_ctx = kwargs["tool_context"]
+            tool_out, ok = await registry.execute(
+                "search_study_materials",
+                '{"query": "三次握手"}',
+                tool_ctx,
+            )
+            assert ok is True
+        captured_chat_calls.append(
+            {
+                "user_prompt": user_prompt,
+                "images": kwargs.get("images"),
+                "tool_out": tool_out,
+            }
+        )
+        return ChatAgentRunResult(reply="已根据图片为您解析。", used_tools=bool(tool_out))
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         with (
             patch("doc2drill.vision.call_llm_vision_text", new=mock_vision),
-            patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_structured),
+            patch("api.chat_agent_service.call_llm_chat_with_tools", side_effect=_fake_chat),
         ):
-            # 1) QA hits document image -> triggers vision once & caches it
+            # 1) QA hits document image via search_study_materials -> triggers vision once & caches it
             resp1 = await ac.post(
                 f"/api/conversations/{conv_id}/chat",
                 json={"message": "解释一下三次握手示意图"},
             )
             assert resp1.status_code == 200
             assert mock_vision.await_count == 1
-            assert "【关联图片视觉精解】" in str(captured_structured_calls[0]["user_prompt"])
+            assert "【关联图片视觉精解】" in str(captured_chat_calls[0]["tool_out"])
 
             # 2) Subsequent quiz enrichment reuses cached vision_description with 0 extra vision calls
             enriched_for_quiz = await enrich_text_with_vision_descriptions(conv_id, chunk_text)
@@ -279,7 +295,7 @@ async def test_chat_qa_shares_vision_cache_and_accepts_uploaded_images(
             assert img_fetch.headers["content-type"].startswith("image/")
             assert len(img_fetch.content) > 0
 
-            uploaded = captured_structured_calls[1]["images"]
+            uploaded = captured_chat_calls[1]["images"]
             assert isinstance(uploaded, list) and len(uploaded) == 1
 
             # 4) Invalid image payload returns 400/422

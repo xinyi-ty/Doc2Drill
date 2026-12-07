@@ -5,7 +5,7 @@ import json
 import random
 import uuid
 from collections import defaultdict
-from typing import Any
+from typing import Any, Optional
 
 from loguru import logger
 
@@ -30,6 +30,10 @@ from doc2drill.exceptions import (
 )
 from doc2drill.parsers import extract_image_ids_from_text
 from doc2drill.vision import enrich_text_with_vision_descriptions
+from doc2drill.weakness import (
+    build_module_weakness_context,
+    format_module_weakness_for_generator,
+)
 
 _background_tasks: set[asyncio.Task[None]] = set()
 
@@ -136,8 +140,11 @@ def _assign_target_chunks_for_batch(
     chunk_id_to_label: dict[str, str],
     batch_rank: int,
     total_module_batches: int,
+    *,
+    weak_chunk_counts: Optional[dict[str, int]] = None,
+    is_adaptive: bool = False,
 ) -> list[str]:
-    """Assign distinct target chunk slices to each concurrent batch of the same module."""
+    """Assign target chunk slices to each batch, prioritizing weak chunks in adaptive mode."""
     total_chunks = len(mod_chunks)
     if total_chunks == 0:
         return []
@@ -151,13 +158,31 @@ def _assign_target_chunks_for_batch(
     else:
         selected = [mod_chunks[batch_rank % total_chunks]]
 
+    if is_adaptive and weak_chunk_counts:
+        weak_ranked = sorted(
+            [c for c in mod_chunks if weak_chunk_counts.get(str(c["id"]), 0) > 0],
+            key=lambda c: -weak_chunk_counts[str(c["id"])],
+        )
+        if weak_ranked:
+            seen_ids: set[str] = set()
+            merged: list[dict[str, Any]] = []
+            for c in weak_ranked + selected:
+                cid = str(c["id"])
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    merged.append(c)
+            selected = merged[: max(len(selected), min(3, len(merged)))]
+
     hints: list[str] = []
     for c in selected:
-        label = chunk_id_to_label.get(str(c["id"]), "")
+        cid = str(c["id"])
+        label = chunk_id_to_label.get(cid, "")
         prefix = f"[{label}] " if label else ""
         title = c.get("heading_path") or c.get("filename") or "正文"
         summary = str(c.get("chunk_summary") or "").strip()[:80] or "见原文"
-        hints.append(f"{prefix}{title}（{summary}）")
+        weak_cnt = weak_chunk_counts.get(cid, 0) if (is_adaptive and weak_chunk_counts) else 0
+        weak_tag = f"（历史高频错题切片，出错 {weak_cnt} 次）" if weak_cnt > 0 else ""
+        hints.append(f"{prefix}{title}（{summary}）{weak_tag}")
     return hints
 
 
@@ -206,6 +231,7 @@ async def create_batches_for_plan(
                     counts["multiple_choice"],
                     counts["fill_blank"],
                     counts["short_answer"],
+                    alloc.focus.strip(),
                     0,
                     "pending",
                     now,
@@ -221,8 +247,8 @@ async def create_batches_for_plan(
                 INSERT INTO quiz_batches
                 (id, quiz_set_id, module_id, module_title, batch_index,
                  single_choice_count, multiple_choice_count, fill_blank_count,
-                 short_answer_count, is_gap_fill, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 short_answer_count, focus, is_gap_fill, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 row,
             )
@@ -311,6 +337,22 @@ async def _execute_pending_batches(
         stem_pool,
     ) = await _load_module_context(conversation_id)
 
+    async with get_connection() as conn:
+        qs_meta_row = await (
+            await conn.execute(
+                "SELECT style_notes, is_adaptive FROM quiz_sets WHERE id = ?",
+                (quiz_set_id,),
+            )
+        ).fetchone()
+    effective_style_notes = (
+        style_notes.strip()
+        or (str(qs_meta_row["style_notes"] or "").strip() if qs_meta_row else "")
+    )
+    is_adaptive = bool(qs_meta_row["is_adaptive"]) if qs_meta_row else False
+    weakness_ctx_by_mod = (
+        await build_module_weakness_context(conversation_id) if is_adaptive else {}
+    )
+
     for round_idx in range(cfg.max_gap_fill_rounds + 1):
         async with get_connection() as conn:
             b_cur = await conn.execute(
@@ -334,6 +376,11 @@ async def _execute_pending_batches(
                 "short_answer": 0,
             }
         )
+
+        gap_focus_by_mod: dict[tuple[str, str], str] = {
+            (str(pb["module_id"]), str(pb["module_title"])): str(pb.get("focus") or "")
+            for pb in pending_batches
+        }
 
         module_batch_groups: dict[str, list[str]] = defaultdict(list)
         for pb in pending_batches:
@@ -377,6 +424,7 @@ async def _execute_pending_batches(
                         module_text = await enrich_text_with_vision_descriptions(
                             conversation_id, module_text, quiz_set_id=quiz_set_id
                         )
+                    batch_focus = str(batch.get("focus") or "")
                     alloc = ModuleAllocation(
                         module_id=batch["module_id"],
                         module_title=mod_title,
@@ -384,15 +432,32 @@ async def _execute_pending_batches(
                         multiple_choice=batch["multiple_choice_count"],
                         fill_blank=batch["fill_blank_count"],
                         short_answer=batch["short_answer_count"],
+                        focus=batch_focus,
                     )
                     async with dedup_lock:
                         avoid_snapshot = list(stem_pool[-30:])
 
+                    mod_weak_ctx = weakness_ctx_by_mod.get(str(batch["module_id"]))
+                    weak_chunk_counts = (
+                        mod_weak_ctx.get("weak_chunk_counts") if mod_weak_ctx else None
+                    )
                     batch_rank, total_mod_batches = batch_rank_map.get(
                         str(batch["id"]), (0, 1)
                     )
                     target_chunk_hints = _assign_target_chunks_for_batch(
-                        mod_chunks, chunk_id_to_label, batch_rank, total_mod_batches
+                        mod_chunks,
+                        chunk_id_to_label,
+                        batch_rank,
+                        total_mod_batches,
+                        weak_chunk_counts=weak_chunk_counts,
+                        is_adaptive=is_adaptive,
+                    )
+                    weakness_context_text = (
+                        format_module_weakness_for_generator(
+                            mod_weak_ctx, chunk_id_to_label
+                        )
+                        if is_adaptive
+                        else ""
                     )
 
                     generated: list[GeneratedQuestion] = []
@@ -403,11 +468,12 @@ async def _execute_pending_batches(
                                 module_summary=mod_summary,
                                 module_text=module_text,
                                 allocation=alloc,
-                                style_notes=style_notes,
+                                style_notes=effective_style_notes,
                                 reference_style=ref_style,
                                 covered_topics=covered_topics,
                                 avoid_stems=avoid_snapshot,
                                 target_chunk_hints=target_chunk_hints,
+                                weakness_context=weakness_context_text,
                                 usage_context={
                                     "conversation_id": conversation_id,
                                     "quiz_set_id": quiz_set_id,
@@ -684,8 +750,8 @@ async def _execute_pending_batches(
                     INSERT INTO quiz_batches
                     (id, quiz_set_id, module_id, module_title, batch_index,
                      single_choice_count, multiple_choice_count, fill_blank_count,
-                     short_answer_count, is_gap_fill, status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
+                     short_answer_count, focus, is_gap_fill, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
                     """,
                     (
                         str(uuid.uuid4()),
@@ -697,6 +763,7 @@ async def _execute_pending_batches(
                         counts["multiple_choice"],
                         counts["fill_blank"],
                         counts["short_answer"],
+                        gap_focus_by_mod.get((str(mod_id), str(mod_title)), ""),
                         now_gap,
                         now_gap,
                     ),

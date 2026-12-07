@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     message_type TEXT NOT NULL DEFAULT 'text',
     quiz_set_id TEXT,
+    tool_trace TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
@@ -159,6 +160,8 @@ CREATE TABLE IF NOT EXISTS quiz_sets (
     total_batches INTEGER NOT NULL DEFAULT 0,
     review_rejected_count INTEGER NOT NULL DEFAULT 0,
     review_discarded_count INTEGER NOT NULL DEFAULT 0,
+    style_notes TEXT NOT NULL DEFAULT '',
+    is_adaptive INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     error_message TEXT,
     created_at TEXT NOT NULL,
@@ -189,6 +192,7 @@ CREATE TABLE IF NOT EXISTS quiz_batches (
     multiple_choice_count INTEGER NOT NULL DEFAULT 0,
     fill_blank_count INTEGER NOT NULL DEFAULT 0,
     short_answer_count INTEGER NOT NULL DEFAULT 0,
+    focus TEXT NOT NULL DEFAULT '',
     is_gap_fill INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     error_message TEXT,
@@ -336,6 +340,16 @@ async def init_db() -> None:
             conn, "question_attempts", "used_tool_lookup", "INTEGER NOT NULL DEFAULT 0"
         )
         await _ensure_column(conn, "question_attempts", "source_citations", "TEXT")
+        await _ensure_column(
+            conn, "quiz_sets", "style_notes", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _ensure_column(
+            conn, "quiz_sets", "is_adaptive", "INTEGER NOT NULL DEFAULT 0"
+        )
+        await _ensure_column(
+            conn, "quiz_batches", "focus", "TEXT NOT NULL DEFAULT ''"
+        )
+        await _ensure_column(conn, "messages", "tool_trace", "TEXT")
 
         # Recover grading jobs interrupted mid-flight on previous shutdown.
         await conn.execute(

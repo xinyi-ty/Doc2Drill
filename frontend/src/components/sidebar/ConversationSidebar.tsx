@@ -210,7 +210,7 @@ export function ConversationSidebar({ onOpenSettings }: ConversationSidebarProps
                         setActiveConversationId(conv.id)
                       }
                     }}
-                    className={`group relative flex cursor-pointer items-center rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+                    className={`group flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
                       isActive
                         ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                         : 'text-[var(--text-primary)]/85 hover:bg-[var(--bg-hover)]'
@@ -219,11 +219,7 @@ export function ConversationSidebar({ onOpenSettings }: ConversationSidebarProps
                     <span className="min-w-0 flex-1 truncate">
                       {conv.title}
                     </span>
-                    <div
-                      className={`pointer-events-none absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md pl-2 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 ${
-                        isActive ? 'bg-[var(--bg-active)]' : 'bg-[var(--bg-hover)]'
-                      }`}
-                    >
+                    <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
                       <button
                         type="button"
                         onClick={(e) => {

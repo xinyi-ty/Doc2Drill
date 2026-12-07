@@ -15,7 +15,6 @@ from api.quiz_service import _background_tasks
 from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.grader import GradingOutput
 from doc2drill.agents.planner import (
-    ChatRouteDecision,
     ChunkSummaryOutput,
     ModuleAllocation,
     ModulePlanOutput,
@@ -24,6 +23,7 @@ from doc2drill.agents.planner import (
 )
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
+from doc2drill.llm_client import ChatAgentRunResult
 
 
 @pytest.fixture()
@@ -148,21 +148,30 @@ async def test_chat_quiz_generation_and_async_grading(
     detail_res = await client.get(f"/api/conversations/{conv_id}/detail")
     module_id = detail_res.json()["modules"][0]["id"]
 
-    quiz_decision = ChatRouteDecision(
-        intent="generate_quiz",
-        reply="好的，已为你安排生成 2 道基础测试题。",
-        quiz_plan=QuizDispatchPlan(
-            title="TCP 基础小测",
-            allocations=[
-                ModuleAllocation(
-                    module_id=module_id,
-                    module_title="基础概念",
-                    single_choice=1,
-                    short_answer=1,
-                )
-            ],
-        ),
+    quiz_plan = QuizDispatchPlan(
+        title="TCP 基础小测",
+        allocations=[
+            ModuleAllocation(
+                module_id=module_id,
+                module_title="基础概念",
+                single_choice=1,
+                short_answer=1,
+            )
+        ],
     )
+
+    async def _fake_chat(system_prompt: str, user_prompt: str, **kwargs):
+        registry = kwargs["registry"]
+        tool_ctx = kwargs["tool_context"]
+        _, ok = await registry.execute(
+            "dispatch_quiz_generation",
+            json.dumps(quiz_plan.model_dump(), ensure_ascii=False),
+            tool_ctx,
+        )
+        assert ok is True
+        return ChatAgentRunResult(
+            reply="好的，已为你安排生成 2 道基础测试题。", used_tools=True
+        )
     generated_questions = [
         GeneratedQuestion(
             question_type="single_choice",
@@ -182,8 +191,8 @@ async def test_chat_quiz_generation_and_async_grading(
 
     with (
         patch(
-            "api.routers.chat.route_chat_message",
-            new=AsyncMock(return_value=quiz_decision),
+            "api.chat_agent_service.call_llm_chat_with_tools",
+            side_effect=_fake_chat,
         ),
         patch(
             "api.quiz_service.generate_module_questions",

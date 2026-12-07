@@ -66,6 +66,7 @@ async def generate_module_questions(
     covered_topics: list[str] | None = None,
     avoid_stems: list[str] | None = None,
     target_chunk_hints: Optional[list[str]] = None,
+    weakness_context: Optional[str] = None,
     usage_context: Optional[dict[str, Optional[str]]] = None,
 ) -> list[GeneratedQuestion]:
     """Generate structured questions with static module context locked in system prefix for Prompt Caching."""
@@ -113,11 +114,26 @@ async def generate_module_questions(
             f"{hints_str}\n"
         )
 
+    focus_parts: list[str] = []
+    if allocation.focus and allocation.focus.strip():
+        focus_parts.append(f"模块侧重：{allocation.focus.strip()}")
+    if style_notes and style_notes.strip():
+        focus_parts.append(f"整体风格：{style_notes.strip()}")
+    focus_line = "；".join(focus_parts) or "均衡覆盖核心概念与理解应用"
+
+    weakness_block = ""
+    if weakness_context and weakness_context.strip():
+        weakness_block = (
+            "\n【历史错题与薄弱考点（请针对相同薄弱考点更换场景、条件或设问角度命制变式题，严禁照抄原题题干）】\n"
+            f"{weakness_context.strip()}\n"
+        )
+
     user_prompt = (
         f"【本批次题量要求】单选题 {allocation.single_choice} 题，多选题 {allocation.multiple_choice} 题，"
         f"填空题 {allocation.fill_blank} 题，简答题 {allocation.short_answer} 题（共 {allocation.total} 题）。\n"
-        f"【侧重与风格】{allocation.focus or style_notes or '均衡覆盖核心概念与理解应用'}\n"
+        f"【侧重与风格】{focus_line}\n"
         f"{coverage_block}"
+        f"{weakness_block}"
         f"{avoid_block}"
     )
 

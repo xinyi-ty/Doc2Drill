@@ -1,11 +1,13 @@
 """OpenAI-compatible async LLM client, error classification, and JSON parsing."""
 
+import asyncio
 import base64
 import json
 import re
 import time
 import uuid
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional, Type, TypeVar
 
 from loguru import logger
@@ -21,7 +23,7 @@ from openai import (
 from openai import (
     RateLimitError as OpenAIRateLimitError,
 )
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from doc2drill.config import get_model_env_config, get_project_config
 from doc2drill.database import get_connection, utc_now_iso
@@ -32,6 +34,7 @@ from doc2drill.exceptions import (
     ExternalServiceError,
     RateLimitError,
 )
+from doc2drill.tooling import ToolRegistry
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -471,5 +474,421 @@ async def call_llm_vision_text(
     except Exception as exc:
         exc_cls, msg = classify_error(exc)
         raise exc_cls(msg) from exc
+    finally:
+        await client.close()
+
+
+class ToolCallRecord(BaseModel):
+    """Audit record for a single tool invocation inside a chat turn."""
+
+    round_index: int
+    tool_name: str
+    is_mutating: bool
+    ok: bool
+    latency_ms: int
+
+
+class ChatAgentRunResult(BaseModel):
+    """Final Markdown reply and tool trace returned by call_llm_chat_with_tools."""
+
+    reply: str
+    used_tools: bool = False
+    tool_calls_log: list[ToolCallRecord] = Field(default_factory=list)
+
+
+class ThinkTagStreamFilter:
+    """Stateful streaming filter stripping <think>...</think> across arbitrary chunks."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self._pending = ""
+
+    @staticmethod
+    def _suffix_prefix_len(lower_text: str, tag: str) -> int:
+        max_k = min(len(lower_text), len(tag) - 1)
+        for k in range(max_k, 0, -1):
+            if lower_text.endswith(tag[:k]):
+                return k
+        return 0
+
+    def feed(self, chunk: str) -> tuple[str, bool]:
+        """Consume a delta chunk and return (visible_text, entered_think_now)."""
+        if not chunk:
+            return "", False
+        buf = self._pending + chunk
+        self._pending = ""
+        visible_parts: list[str] = []
+        entered_think_now = False
+
+        while buf:
+            lower_buf = buf.lower()
+            if not self.in_think:
+                idx = lower_buf.find(self._OPEN)
+                if idx >= 0:
+                    if idx > 0:
+                        visible_parts.append(buf[:idx])
+                    buf = buf[idx + len(self._OPEN) :]
+                    self.in_think = True
+                    entered_think_now = True
+                    continue
+                keep = self._suffix_prefix_len(lower_buf, self._OPEN)
+                if keep > 0:
+                    if len(buf) > keep:
+                        visible_parts.append(buf[:-keep])
+                    self._pending = buf[-keep:]
+                else:
+                    visible_parts.append(buf)
+                break
+
+            idx = lower_buf.find(self._CLOSE)
+            if idx >= 0:
+                buf = buf[idx + len(self._CLOSE) :]
+                self.in_think = False
+                continue
+            keep = self._suffix_prefix_len(lower_buf, self._CLOSE)
+            self._pending = buf[-keep:] if keep > 0 else ""
+            break
+
+        return "".join(visible_parts), entered_think_now
+
+    def flush(self) -> str:
+        """Flush any buffered non-thinking text at stream end."""
+        out = "" if self.in_think else self._pending
+        self._pending = ""
+        return out
+
+
+async def _stream_completion_round(
+    client: AsyncOpenAI,
+    req_kwargs: dict[str, Any],
+    *,
+    include_stream_usage: bool,
+    on_event: Optional[Callable[[dict[str, Any]], Awaitable[None]]],
+) -> tuple[str, str, list[Any], Optional[str], Any, bool]:
+    """Execute one streaming chat completion round and reassemble delta tool_calls."""
+    stream_kwargs = dict(req_kwargs)
+    stream_kwargs["stream"] = True
+    if include_stream_usage:
+        stream_kwargs["stream_options"] = {"include_usage": True}
+
+    try:
+        stream = await client.chat.completions.create(**stream_kwargs)
+    except APIStatusError as exc:
+        if (
+            include_stream_usage
+            and exc.status_code in (400, 422)
+            and "stream_options" in str(exc).lower()
+        ):
+            include_stream_usage = False
+            stream_kwargs.pop("stream_options", None)
+            stream = await client.chat.completions.create(**stream_kwargs)
+        else:
+            raise
+
+    think_filter = ThinkTagStreamFilter()
+    raw_parts: list[str] = []
+    visible_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    sent_thinking_status = False
+    tool_calls_acc: dict[int, dict[str, str]] = {}
+    final_usage: Any = None
+
+    async for chunk in stream:
+        if getattr(chunk, "usage", None) is not None:
+            final_usage = chunk.usage
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+        delta = choices[0].delta
+
+        delta_reasoning = getattr(delta, "reasoning_content", None)
+        if delta_reasoning:
+            reasoning_parts.append(str(delta_reasoning))
+            if not sent_thinking_status and on_event is not None:
+                sent_thinking_status = True
+                await on_event(
+                    {
+                        "type": "status",
+                        "stage": "thinking",
+                        "label": "正在深度思考...",
+                    }
+                )
+
+        delta_tcs = getattr(delta, "tool_calls", None) or []
+        for tc_delta in delta_tcs:
+            raw_idx = getattr(tc_delta, "index", None)
+            idx = int(raw_idx) if raw_idx is not None else 0
+            slot = tool_calls_acc.setdefault(
+                idx, {"id": "", "name": "", "arguments": ""}
+            )
+            if getattr(tc_delta, "id", None):
+                slot["id"] = str(tc_delta.id)
+            fn = getattr(tc_delta, "function", None)
+            if fn is not None:
+                if getattr(fn, "name", None):
+                    slot["name"] += str(fn.name)
+                if getattr(fn, "arguments", None):
+                    slot["arguments"] += str(fn.arguments)
+
+        delta_content = getattr(delta, "content", None)
+        if delta_content:
+            text_chunk = str(delta_content)
+            raw_parts.append(text_chunk)
+            visible, entered_think = think_filter.feed(text_chunk)
+            if entered_think and not sent_thinking_status and on_event is not None:
+                sent_thinking_status = True
+                await on_event(
+                    {
+                        "type": "status",
+                        "stage": "thinking",
+                        "label": "正在深度思考...",
+                    }
+                )
+            if visible:
+                visible_parts.append(visible)
+                if on_event is not None:
+                    await on_event({"type": "delta", "content": visible})
+
+    tail = think_filter.flush()
+    if tail:
+        visible_parts.append(tail)
+        if on_event is not None:
+            await on_event({"type": "delta", "content": tail})
+
+    reassembled_tcs = [
+        SimpleNamespace(
+            id=slot["id"] or f"call_{idx}",
+            function=SimpleNamespace(name=slot["name"], arguments=slot["arguments"]),
+        )
+        for idx, slot in sorted(tool_calls_acc.items())
+        if slot["name"]
+    ]
+    return (
+        "".join(raw_parts),
+        "".join(visible_parts),
+        reassembled_tcs,
+        "".join(reasoning_parts) or None,
+        final_usage,
+        include_stream_usage,
+    )
+
+
+async def call_llm_chat_with_tools(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    registry: ToolRegistry,
+    tool_context: Any,
+    role: str = "agent1",
+    temperature: Optional[float] = None,
+    max_tokens: int = 4096,
+    max_tool_rounds: Optional[int] = None,
+    history_messages: Optional[list[dict[str, Any]]] = None,
+    images: Optional[list[tuple[str, bytes]]] = None,
+    usage_context: Optional[dict[str, Optional[str]]] = None,
+    on_event: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
+    stream_text: bool = False,
+) -> ChatAgentRunResult:
+    """Run native Markdown chat with multi-round function calling and usage tracking."""
+    cfg = await get_llm_config(role)
+    llm_cfg = get_project_config().llm
+    resolved_temp = llm_cfg.qa_temperature if temperature is None else temperature
+    resolved_rounds = (
+        llm_cfg.chat_max_tool_rounds if max_tool_rounds is None else max_tool_rounds
+    )
+    client = AsyncOpenAI(
+        api_key=cfg.api_key, base_url=cfg.base_url, timeout=llm_cfg.request_timeout_sec
+    )
+    openai_tools = registry.to_openai_tools()
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    for h_msg in history_messages or []:
+        h_role = str(h_msg.get("role") or "").strip()
+        h_content = str(h_msg.get("content") or "")
+        if h_role in ("user", "assistant") and h_content:
+            messages.append({"role": h_role, "content": h_content})
+    messages.append(
+        {"role": "user", "content": _build_user_content(user_prompt, images)}
+    )
+
+    used_tools = False
+    tool_calls_log: list[ToolCallRecord] = []
+
+    async def _run_single_tool(
+        round_idx: int, tc: Any
+    ) -> tuple[str, str, ToolCallRecord]:
+        name = str(tc.function.name)
+        spec = registry.get(name)
+        is_mutating = bool(spec.is_mutating) if spec is not None else False
+        if on_event is not None:
+            await on_event(
+                {
+                    "type": "tool_start",
+                    "id": str(tc.id),
+                    "round": round_idx,
+                    "tool": name,
+                    "arguments": str(tc.function.arguments or "{}"),
+                }
+            )
+        t_tool = time.perf_counter()
+        output, ok = await registry.execute(
+            name, str(tc.function.arguments or "{}"), tool_context
+        )
+        tool_ms = int((time.perf_counter() - t_tool) * 1000)
+        if on_event is not None:
+            await on_event(
+                {
+                    "type": "tool_end",
+                    "id": str(tc.id),
+                    "round": round_idx,
+                    "tool": name,
+                    "ok": ok,
+                    "latency_ms": tool_ms,
+                    "output": output,
+                }
+            )
+        rec = ToolCallRecord(
+            round_index=round_idx,
+            tool_name=name,
+            is_mutating=is_mutating,
+            ok=ok,
+            latency_ms=tool_ms,
+        )
+        return str(tc.id), output, rec
+
+    include_stream_usage = True
+    try:
+        for round_idx in range(resolved_rounds + 1):
+            allow_tools = round_idx < resolved_rounds and len(openai_tools) > 0
+            try:
+                t0 = time.perf_counter()
+                req_kwargs: dict[str, Any] = {
+                    "model": cfg.model,
+                    "messages": messages,
+                    "temperature": resolved_temp,
+                    "max_tokens": max_tokens,
+                }
+                if allow_tools:
+                    req_kwargs["tools"] = openai_tools
+                    req_kwargs["tool_choice"] = "auto"
+
+                if stream_text:
+                    (
+                        raw_content,
+                        visible_text,
+                        tool_calls,
+                        reasoning_content,
+                        usage_obj,
+                        include_stream_usage,
+                    ) = await _stream_completion_round(
+                        client,
+                        req_kwargs,
+                        include_stream_usage=include_stream_usage,
+                        on_event=on_event,
+                    )
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    if usage_obj is None:
+                        est_in = max(1, len(json.dumps(messages, ensure_ascii=False)) // 2)
+                        est_out = max(1, len(raw_content) // 2)
+                        usage_obj = SimpleNamespace(
+                            prompt_tokens=est_in,
+                            completion_tokens=est_out,
+                            prompt_tokens_details=None,
+                        )
+                    await _record_usage(
+                        role, cfg.model, usage_obj, latency_ms, usage_context
+                    )
+                else:
+                    response = await client.chat.completions.create(**req_kwargs)
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    await _record_usage(
+                        role, cfg.model, response.usage, latency_ms, usage_context
+                    )
+                    choice_msg = response.choices[0].message
+                    raw_content = choice_msg.content or ""
+                    visible_text = THINK_TAG_RE.sub("", raw_content).strip()
+                    tool_calls = getattr(choice_msg, "tool_calls", None) or []
+                    reasoning_content = getattr(choice_msg, "reasoning_content", None)
+            except Doc2DrillError:
+                raise
+            except Exception as exc:
+                exc_cls, msg = classify_error(exc)
+                raise exc_cls(msg) from exc
+
+            if tool_calls and allow_tools:
+                if stream_text and visible_text and on_event is not None:
+                    await on_event({"type": "clear_draft"})
+                used_tools = True
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": raw_content,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
+                }
+                if reasoning_content:
+                    assistant_msg["reasoning_content"] = reasoning_content
+                messages.append(assistant_msg)
+
+                all_readonly = all(
+                    (spec := registry.get(str(tc.function.name))) is not None
+                    and not spec.is_mutating
+                    for tc in tool_calls
+                )
+                if all_readonly and len(tool_calls) > 1:
+                    executed = await asyncio.gather(
+                        *[_run_single_tool(round_idx, tc) for tc in tool_calls]
+                    )
+                else:
+                    executed = []
+                    for tc in tool_calls:
+                        executed.append(await _run_single_tool(round_idx, tc))
+
+                for tc_id, output, rec in executed:
+                    tool_calls_log.append(rec)
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tc_id, "content": output}
+                    )
+
+                if round_idx + 1 == resolved_rounds:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "已达到工具调用轮次上限，请直接基于以上获取到的全部信息，"
+                                "使用清晰规范的 Markdown 输出最终答复。"
+                            ),
+                        }
+                    )
+                continue
+
+            cleaned = visible_text.strip()
+            if cleaned:
+                return ChatAgentRunResult(
+                    reply=cleaned,
+                    used_tools=used_tools,
+                    tool_calls_log=tool_calls_log,
+                )
+
+            if round_idx < resolved_rounds:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "请直接输出清晰规范的 Markdown 回复文本。",
+                    }
+                )
+
+        raise ExternalServiceError("模型未返回有效回复内容")
     finally:
         await client.close()

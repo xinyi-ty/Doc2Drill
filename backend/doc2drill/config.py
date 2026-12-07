@@ -72,6 +72,8 @@ class LLMRuntimeConfig(BaseModel):
     compact_trigger_history_tokens: int = 8000
     compact_keep_recent_tokens: int = 2500
     compact_max_total_tokens: int = 48000
+    chat_max_tool_rounds: int = 6
+    chat_tool_result_max_chars: int = 12000
 
 
 class GradingWorkerConfig(BaseModel):

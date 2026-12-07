@@ -85,6 +85,18 @@ class ReferenceProfileResponse(BaseModel):
     updated_at: str
 
 
+class ToolTraceStepResponse(BaseModel):
+    """Single persisted tool call trace step shown above an assistant reply."""
+
+    id: str
+    tool: str
+    label: str
+    detail: str = ""
+    summary: str = ""
+    ok: bool = True
+    latency_ms: int = 0
+
+
 class MessageResponse(BaseModel):
     """Single chat message in a conversation."""
 
@@ -95,6 +107,7 @@ class MessageResponse(BaseModel):
     message_type: Literal["text", "quiz_card"]
     quiz_set_id: Optional[str] = None
     image_urls: list[str] = Field(default_factory=list)
+    tool_trace: list[ToolTraceStepResponse] = Field(default_factory=list)
     created_at: str
 
 

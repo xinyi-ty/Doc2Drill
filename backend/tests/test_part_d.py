@@ -16,7 +16,6 @@ from api.quiz_service import _background_tasks
 from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.grader import GradingOutput, SourceCitation, _execute_chunk_search
 from doc2drill.agents.planner import (
-    ChatRouteDecision,
     ChunkSummaryOutput,
     ModuleAllocation,
     ModulePlanOutput,
@@ -26,6 +25,7 @@ from doc2drill.agents.planner import (
 from doc2drill.agents.reviewer import ReviewItem
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
+from doc2drill.llm_client import ChatAgentRunResult
 from doc2drill.weakness import build_weakness_profile, format_weakness_summary
 
 
@@ -65,14 +65,25 @@ async def test_generator_critic_review_and_rewrite_loop(client: AsyncClient) -> 
     detail = (await client.get(f"/api/conversations/{conv_id}/detail")).json()
     module_id = detail["modules"][0]["id"]
 
-    decision = ChatRouteDecision(
-        intent="generate_quiz",
-        reply="已调度质检闭环出题。",
-        quiz_plan=QuizDispatchPlan(
-            title="质检测试卷",
-            allocations=[ModuleAllocation(module_id=module_id, module_title="传输层", single_choice=2)],
-        ),
+    quiz_plan = QuizDispatchPlan(
+        title="质检测试卷",
+        allocations=[
+            ModuleAllocation(
+                module_id=module_id, module_title="传输层", single_choice=2
+            )
+        ],
     )
+
+    async def _fake_chat(system_prompt: str, user_prompt: str, **kwargs):
+        registry = kwargs["registry"]
+        tool_ctx = kwargs["tool_context"]
+        _, ok = await registry.execute(
+            "dispatch_quiz_generation",
+            json.dumps(quiz_plan.model_dump(), ensure_ascii=False),
+            tool_ctx,
+        )
+        assert ok is True
+        return ChatAgentRunResult(reply="已调度质检闭环出题。", used_tools=True)
 
     initial_questions = [
         GeneratedQuestion(
@@ -112,7 +123,10 @@ async def test_generator_critic_review_and_rewrite_loop(client: AsyncClient) -> 
         return [ReviewItem(index=0, passed=True, rejection_reason="")]
 
     with (
-        patch("api.routers.chat.route_chat_message", new=AsyncMock(return_value=decision)),
+        patch(
+            "api.chat_agent_service.call_llm_chat_with_tools",
+            side_effect=_fake_chat,
+        ),
         patch("api.quiz_service.generate_module_questions", new=AsyncMock(return_value=initial_questions)),
         patch("api.quiz_service.review_batch_questions", side_effect=_mock_review),
         patch("api.quiz_service.rewrite_rejected_questions", new=AsyncMock(return_value=rewritten_question)),

@@ -12,7 +12,6 @@ from api.quiz_service import _build_labeled_module_text, _build_targeted_review_
 from api.routers.chat import send_chat_message
 from doc2drill.agents.generator import GeneratedQuestion
 from doc2drill.agents.planner import (
-    ChatRouteDecision,
     ChunkSummaryOutput,
     ModulePlanOutput,
     PlannedModule,
@@ -25,6 +24,7 @@ from doc2drill.agents.reviewer import (
     review_batch_questions,
 )
 from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
+from doc2drill.llm_client import ChatAgentRunResult
 from doc2drill.vision import enrich_text_with_vision_descriptions
 
 
@@ -375,17 +375,23 @@ async def test_chat_replan_modules_custom_instruction(tmp_path: Path) -> None:
         restored = await replan_modules(conv1, use_cache=True)
         assert [item["title"] for item in restored] == ["线性回归", "梯度下降"]
 
-    decision = ChatRouteDecision(
-        intent="replan_modules",
-        reply="好的，正在按您的要求合并模块。",
-        module_adjustment_instruction="把两个模块合并",
-    )
+    async def _fake_chat(system_prompt: str, user_prompt: str, **kwargs):
+        registry = kwargs["registry"]
+        tool_ctx = kwargs["tool_context"]
+        _, ok = await registry.execute(
+            "replan_modules",
+            '{"custom_instruction": "把两个模块合并"}',
+            tool_ctx,
+        )
+        assert ok is True
+        return ChatAgentRunResult(reply="好的，正在按您的要求合并模块。", used_tools=True)
+
     with (
         patch(
-            "api.routers.chat.route_chat_message",
-            new=AsyncMock(return_value=decision),
+            "api.chat_agent_service.call_llm_chat_with_tools",
+            side_effect=_fake_chat,
         ),
-        patch("api.routers.chat.spawn_planning", new=AsyncMock(return_value=1)) as sp,
+        patch("api.chat_tools.spawn_planning", new=AsyncMock(return_value=1)) as sp,
     ):
         resp = await send_chat_message(
             conv1, ChatMessageRequest(message="把两个模块合并")

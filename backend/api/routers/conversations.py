@@ -230,7 +230,7 @@ async def get_conversation_detail(
         async with get_connection() as conn:
             msg_cur = await conn.execute(
                 """
-                SELECT id, conversation_id, role, content, message_type, quiz_set_id, created_at
+                SELECT id, conversation_id, role, content, message_type, quiz_set_id, tool_trace, created_at
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY created_at ASC
@@ -277,8 +277,17 @@ async def get_conversation_detail(
             reference_profile=ref_profile,
             messages=[
                 MessageResponse(
-                    **dict(r),
+                    id=r["id"],
+                    conversation_id=r["conversation_id"],
+                    role=r["role"],
+                    content=r["content"],
+                    message_type=r["message_type"],
+                    quiz_set_id=r["quiz_set_id"],
+                    created_at=r["created_at"],
                     image_urls=images_by_msg.get(str(r["id"]), []),
+                    tool_trace=json.loads(r["tool_trace"])
+                    if r["tool_trace"]
+                    else [],
                 )
                 for r in msg_rows
             ],

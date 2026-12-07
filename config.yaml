@@ -39,6 +39,8 @@ llm:
   qa_temperature: 0.3
   structured_temperature: 0.2
   grading_temperature: 0.1
+  chat_max_tool_rounds: 6
+  chat_tool_result_max_chars: 12000
 
 grading_worker:
   poll_interval_sec: 1.0

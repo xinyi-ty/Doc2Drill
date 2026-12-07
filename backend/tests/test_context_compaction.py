@@ -8,7 +8,6 @@ from httpx import ASGITransport, AsyncClient
 
 from api.main import app
 from doc2drill.agents.planner import (
-    ChatRouteDecision,
     ContextSummaryOutput,
     _select_compaction_split,
     _slice_uncompacted_messages,
@@ -16,6 +15,7 @@ from doc2drill.agents.planner import (
 )
 from doc2drill.config import get_project_config
 from doc2drill.database import get_connection, init_db, set_db_path, utc_now_iso
+from doc2drill.llm_client import ChatAgentRunResult
 
 
 def test_token_estimation_and_compaction_split() -> None:
@@ -64,6 +64,9 @@ async def test_chat_preflight_token_compaction_and_context_usage_api(
     async def _fake_structured(system_prompt: str, user_prompt: str, schema_model, **kwargs):
         if schema_model is ContextSummaryOutput:
             return ContextSummaryOutput(summary="用户正在复习操作系统时间片轮转与页表置换。")
+        raise AssertionError(f"Unexpected schema_model: {schema_model}")
+
+    async def _fake_chat(system_prompt: str, user_prompt: str, **kwargs):
         recorded_calls.append(
             {
                 "system_prompt": system_prompt,
@@ -71,11 +74,14 @@ async def test_chat_preflight_token_compaction_and_context_usage_api(
                 "history_messages": kwargs.get("history_messages") or [],
             }
         )
-        return ChatRouteDecision(intent="qa", reply="这是本轮的知识点详细解答。" * 12)
+        return ChatAgentRunResult(reply="这是本轮的知识点详细解答。" * 12)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        with patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_structured):
+        with (
+            patch("doc2drill.agents.planner.call_llm_structured", side_effect=_fake_structured),
+            patch("api.chat_agent_service.call_llm_chat_with_tools", side_effect=_fake_chat),
+        ):
             # Turn 1 & Turn 2 stay below 300 history tokens -> no compaction, identical system_prompt
             r1 = await ac.post(
                 f"/api/conversations/{conv_id}/chat",

@@ -1,13 +1,14 @@
 'use client'
 
+import { useQueryClient } from '@tanstack/react-query'
 import { BookX, ExternalLink, Loader2, Sparkles, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { MarkdownContent } from '@/components/common/MarkdownContent'
 import {
   useConversationReview,
-  useSendChatMessage,
   useWeaknessProfile,
 } from '@/lib/hooks/use-workspace'
+import { useChatStreamStore } from '@/lib/stores/chat-stream-store'
 import { useWorkspaceStore } from '@/lib/stores/workspace-store'
 
 interface CostReviewModalProps {
@@ -40,10 +41,14 @@ export function CostReviewModal({
       question_type: typeFilter || undefined,
     }
   )
+  const queryClient = useQueryClient()
   const { data: weaknessData } = useWeaknessProfile(
     open ? conversationId : null
   )
-  const sendChat = useSendChatMessage(conversationId)
+  const isStreaming = useChatStreamStore((s) =>
+    conversationId ? Boolean(s.streams[conversationId]) : false
+  )
+  const startStream = useChatStreamStore((s) => s.startStream)
 
   useEffect(() => {
     if (!open) return
@@ -107,11 +112,13 @@ export function CostReviewModal({
                       </div>
                       <button
                         type="button"
-                        disabled={sendChat.isPending}
+                        disabled={isStreaming}
                         onClick={() => {
-                          sendChat.mutate({
+                          void startStream({
+                            conversationId,
                             message:
                               '请根据我的个人薄弱点画像，针对低正确率模块和高频遗漏考点生成 15 道自适应强化变式题（包含单选、填空和简答）。',
+                            queryClient,
                           })
                           onClose()
                         }}
