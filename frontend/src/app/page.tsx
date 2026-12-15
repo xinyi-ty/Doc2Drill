@@ -23,6 +23,7 @@ export default function HomePage() {
     isRightFullscreen,
     theme,
     setActiveConversationId,
+    openQuizSet,
     setRightPanelWidth,
     setRightFullscreen,
     toggleSidebarCollapsed,
@@ -31,12 +32,27 @@ export default function HomePage() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [isResizing, setIsResizing] = useState(false)
   const workspaceRef = useRef<HTMLDivElement>(null)
+  const appliedDeepLinkRef = useRef(false)
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
 
   useEffect(() => {
+    if (appliedDeepLinkRef.current) return
+    const params = new URLSearchParams(window.location.search)
+    const urlConvId = params.get('conversationId')
+    const urlQuizSetId = params.get('quizSetId')
+    if (urlConvId || urlQuizSetId) {
+      appliedDeepLinkRef.current = true
+      if (urlConvId) {
+        setActiveConversationId(urlConvId)
+      }
+      if (urlQuizSetId) {
+        openQuizSet(urlQuizSetId)
+      }
+      return
+    }
     if (!activeConversationId && !isDraftNewConversation && conversations.length > 0) {
       setActiveConversationId(conversations[0].id)
     }
@@ -44,6 +60,7 @@ export default function HomePage() {
     activeConversationId,
     isDraftNewConversation,
     conversations,
+    openQuizSet,
     setActiveConversationId,
   ])
 

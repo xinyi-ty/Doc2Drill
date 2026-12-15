@@ -11,9 +11,13 @@ from loguru import logger
 from src.core.config import get_project_config
 from src.core.database import get_connection, utc_now_iso
 from src.core.exceptions import Doc2DrillError, InvalidInputError, NotFoundError
+from src.documents.parsers import chunk_document
+from src.planning.agent import ModuleAllocation, QuizDispatchPlan
 from src.quiz.grader import try_local_grade
 from src.quiz.grading_worker import grading_worker
 from src.quiz.schemas import (
+    DirectDispatchQuizRequest,
+    DirectDispatchQuizResponse,
     LocalExportResponse,
     QuestionAttemptResponse,
     QuestionDetailResponse,
@@ -26,9 +30,9 @@ from src.quiz.schemas import (
     SubmitAnswerRequest,
     SubmitAnswerResponse,
 )
-from src.quiz.service import spawn_quiz_execution
+from src.quiz.service import create_batches_for_plan, spawn_quiz_execution
 from src.review.exporter import build_quiz_set_markdown
-from src.review.weakness import apply_mastery_update
+from src.review.weakness import apply_mastery_update, compute_adaptive_allocation
 
 router = APIRouter()
 
@@ -562,3 +566,275 @@ async def get_quiz_review_logs(quiz_set_id: str) -> QuizReviewSummaryResponse:
     except Exception as exc:
         logger.exception(f"Failed to fetch review logs for {quiz_set_id}: {exc}")
         raise HTTPException(status_code=500, detail="获取质检日志失败")
+
+
+@router.post(
+    "/conversations/{conversation_id}/quiz-sets/dispatch",
+    response_model=DirectDispatchQuizResponse,
+)
+async def dispatch_quiz_direct(
+    conversation_id: str, payload: DirectDispatchQuizRequest
+) -> DirectDispatchQuizResponse:
+    """Persist dsh-planned modules (or reuse existing modules) and dispatch Agent 2."""
+    try:
+        has_modules = bool(payload.modules)
+        has_allocations = bool(payload.allocations)
+        if has_modules == has_allocations:
+            raise InvalidInputError(
+                "请二选一提供 modules（首次出题）或 allocations（复用已有模块），不能同时提供或同时为空"
+            )
+
+        cfg = get_project_config()
+        now = utc_now_iso()
+        allocations: list[ModuleAllocation] = []
+        recommendation_note = ""
+        adaptive_mode = payload.adaptive_mode
+
+        async with get_connection() as conn:
+            conv_row = await (
+                await conn.execute(
+                    "SELECT id FROM conversations WHERE id = ?", (conversation_id,)
+                )
+            ).fetchone()
+            if not conv_row:
+                raise NotFoundError("对话不存在")
+
+            if payload.modules:
+                new_chars = sum(len(m.content.strip()) for m in payload.modules)
+                existing_row = await (
+                    await conn.execute(
+                        "SELECT COALESCE(SUM(char_count), 0) AS total FROM documents WHERE conversation_id = ?",
+                        (conversation_id,),
+                    )
+                ).fetchone()
+                existing_chars = int(existing_row["total"]) if existing_row else 0
+                max_chars = cfg.documents.max_conversation_chars
+                if existing_chars + new_chars > max_chars:
+                    raise InvalidInputError(
+                        f"对话资料总字数将超出上限（{existing_chars + new_chars} / {max_chars} 字）"
+                    )
+
+                order_row = await (
+                    await conn.execute(
+                        "SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM knowledge_modules WHERE conversation_id = ?",
+                        (conversation_id,),
+                    )
+                ).fetchone()
+                next_order = int(order_row["max_order"]) + 1 if order_row else 0
+
+                for idx, mod in enumerate(payload.modules):
+                    text = mod.content.strip()
+                    title = mod.title.strip()
+                    doc_id = str(uuid.uuid4())
+                    await conn.execute(
+                        """
+                        INSERT INTO documents (id, conversation_id, filename, doc_role, content_text, doc_summary, char_count, created_at)
+                        VALUES (?, ?, ?, 'study_material', ?, ?, ?, ?)
+                        """,
+                        (
+                            doc_id,
+                            conversation_id,
+                            f"{title}.md",
+                            text,
+                            mod.summary.strip() or text[:200],
+                            len(text),
+                            now,
+                        ),
+                    )
+                    chunks = chunk_document(
+                        text,
+                        chunk_size=cfg.documents.chunk_size_chars,
+                        overlap=cfg.documents.chunk_overlap_chars,
+                    )
+                    chunk_ids: list[str] = []
+                    for ch in chunks:
+                        chunk_id = str(uuid.uuid4())
+                        chunk_ids.append(chunk_id)
+                        await conn.execute(
+                            """
+                            INSERT INTO document_chunks
+                            (id, document_id, conversation_id, chunk_index, heading_path, content_text, char_count, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                chunk_id,
+                                doc_id,
+                                conversation_id,
+                                ch.chunk_index,
+                                ch.heading_path or title,
+                                ch.content_text,
+                                ch.char_count,
+                                now,
+                            ),
+                        )
+
+                    module_id = str(uuid.uuid4())
+                    await conn.execute(
+                        """
+                        INSERT INTO knowledge_modules
+                        (id, conversation_id, title, summary, source_doc_ids, source_chunk_ids, sort_order, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            module_id,
+                            conversation_id,
+                            title,
+                            mod.summary.strip() or f"{title}（由 dsh 规划）",
+                            json.dumps([doc_id], ensure_ascii=False),
+                            json.dumps(chunk_ids, ensure_ascii=False),
+                            next_order + idx,
+                            now,
+                        ),
+                    )
+                    allocations.append(
+                        ModuleAllocation(
+                            module_id=module_id,
+                            module_title=title,
+                            single_choice=mod.single_choice,
+                            multiple_choice=mod.multiple_choice,
+                            fill_blank=mod.fill_blank,
+                            short_answer=mod.short_answer,
+                            focus=mod.focus.strip(),
+                        )
+                    )
+
+                await conn.execute(
+                    """
+                    UPDATE conversations
+                    SET planning_status = 'ready', planning_error = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, conversation_id),
+                )
+            else:
+                assert payload.allocations is not None
+                mod_rows = await (
+                    await conn.execute(
+                        "SELECT id, title FROM knowledge_modules WHERE conversation_id = ?",
+                        (conversation_id,),
+                    )
+                ).fetchall()
+                mods_by_id = {str(r["id"]): str(r["title"]) for r in mod_rows}
+                if not mods_by_id:
+                    raise InvalidInputError("当前对话尚无已保存的知识模块，请改用 modules 参数传入模块")
+                invalid_ids = [
+                    a.module_id for a in payload.allocations if a.module_id not in mods_by_id
+                ]
+                if invalid_ids:
+                    raise InvalidInputError(f"allocations 包含无效的 module_id: {invalid_ids}")
+                for a in payload.allocations:
+                    allocations.append(
+                        ModuleAllocation(
+                            module_id=a.module_id,
+                            module_title=mods_by_id[a.module_id],
+                            single_choice=a.single_choice,
+                            multiple_choice=a.multiple_choice,
+                            fill_blank=a.fill_blank,
+                            short_answer=a.short_answer,
+                            focus=a.focus.strip(),
+                        )
+                    )
+
+            total_count = sum(a.total for a in allocations)
+            min_q = cfg.quiz_generation.min_questions
+            max_q = cfg.quiz_generation.max_questions
+            if total_count < min_q or total_count > max_q:
+                raise InvalidInputError(
+                    f"总题量 {total_count} 超出允许范围（{min_q} ~ {max_q}）"
+                )
+
+            await conn.commit()
+
+        if adaptive_mode and len(allocations) > 1:
+            quota = await compute_adaptive_allocation(
+                conversation_id,
+                total_count,
+                allowed_module_ids=[a.module_id for a in allocations],
+            )
+            if quota.get("is_effective") and quota.get("module_allocations"):
+                target_by_id = {
+                    str(m["module_id"]): int(m["count"])
+                    for m in quota["module_allocations"]
+                }
+                for idx, alloc in enumerate(allocations):
+                    new_total = target_by_id.get(alloc.module_id)
+                    if new_total is not None and new_total >= 0 and alloc.total > 0:
+                        ratio = new_total / alloc.total
+                        sc = round(alloc.single_choice * ratio)
+                        mc = round(alloc.multiple_choice * ratio)
+                        fb = round(alloc.fill_blank * ratio)
+                        sa = max(0, new_total - sc - mc - fb)
+                        allocations[idx] = ModuleAllocation(
+                            module_id=alloc.module_id,
+                            module_title=alloc.module_title,
+                            single_choice=sc,
+                            multiple_choice=mc,
+                            fill_blank=fb,
+                            short_answer=sa,
+                            focus=alloc.focus,
+                        )
+                recommendation_note = f"自适应配比（{sum(a.total for a in allocations)}题）"
+
+        plan = QuizDispatchPlan(
+            title=payload.title.strip(),
+            style_notes=payload.style_notes.strip(),
+            adaptive_mode=adaptive_mode,
+            allocations=allocations,
+        )
+        total_count = sum(a.total for a in plan.allocations)
+        quiz_set_id = str(uuid.uuid4())
+        async with get_connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO quiz_sets
+                (id, conversation_id, title, total_count, completed_batches, total_batches,
+                 style_notes, is_adaptive, recommendation_note, status, created_at)
+                VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, 'generating', ?)
+                """,
+                (
+                    quiz_set_id,
+                    conversation_id,
+                    plan.title,
+                    total_count,
+                    plan.style_notes,
+                    1 if plan.adaptive_mode else 0,
+                    recommendation_note,
+                    now,
+                ),
+            )
+            await conn.execute(
+                """
+                INSERT INTO messages (id, conversation_id, role, content, message_type, quiz_set_id, created_at)
+                VALUES (?, ?, 'assistant', ?, 'quiz_card', ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    conversation_id,
+                    f"已为你派发出题任务：**{plan.title}**（共 {total_count} 题），点击下方卡片即可开始作答。",
+                    quiz_set_id,
+                    now,
+                ),
+            )
+            await conn.commit()
+
+        total_batches = await create_batches_for_plan(quiz_set_id, plan)
+        spawn_quiz_execution(quiz_set_id, conversation_id)
+
+        return DirectDispatchQuizResponse(
+            quiz_set_id=quiz_set_id,
+            conversation_id=conversation_id,
+            title=plan.title,
+            total_count=total_count,
+            total_batches=total_batches,
+            status="generating",
+            adaptive_mode=plan.adaptive_mode,
+            recommendation_note=recommendation_note,
+            frontend_url=f"http://localhost:3000/?conversationId={conversation_id}&quizSetId={quiz_set_id}",
+        )
+    except HTTPException:
+        raise
+    except Doc2DrillError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Failed to dispatch direct quiz: {exc}")
+        raise HTTPException(status_code=500, detail="直接派发出题失败")

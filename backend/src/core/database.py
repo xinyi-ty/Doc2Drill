@@ -37,10 +37,11 @@ async def get_connection() -> AsyncIterator[aiosqlite.Connection]:
     """Open an async SQLite connection with foreign keys enabled."""
     db_file = get_db_path()
     db_file.parent.mkdir(parents=True, exist_ok=True)
-    conn = await aiosqlite.connect(db_file)
+    conn = await aiosqlite.connect(db_file, timeout=10.0)
     conn.row_factory = aiosqlite.Row
     try:
         await conn.execute("PRAGMA foreign_keys = ON;")
+        await conn.execute("PRAGMA busy_timeout = 10000;")
         yield conn
     except aiosqlite.Error as exc:
         raise DatabaseOperationError(f"Database operation failed: {exc}") from exc
@@ -310,6 +311,8 @@ async def init_db() -> None:
     """Create tables if missing, migrate columns, and recover interrupted tasks."""
     now = utc_now_iso()
     async with get_connection() as conn:
+        await conn.execute("PRAGMA journal_mode = WAL;")
+        await conn.execute("PRAGMA synchronous = NORMAL;")
         await conn.executescript(SCHEMA_SQL)
         await _ensure_column(
             conn, "conversations", "planning_status", "TEXT NOT NULL DEFAULT 'idle'"

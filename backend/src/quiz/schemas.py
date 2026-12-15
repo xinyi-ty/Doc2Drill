@@ -129,3 +129,51 @@ class QuizReviewSummaryResponse(BaseModel):
     rejected_count: int
     discarded_count: int
     logs: list[QuizReviewLogResponse]
+
+
+class DirectModuleInput(BaseModel):
+    """Module payload provided directly by an external agent (e.g. dsh)."""
+
+    title: str = Field(..., min_length=1, description="知识模块名称")
+    summary: str = Field("", description="模块摘要")
+    content: str = Field(..., min_length=1, description="模块原文内容")
+    single_choice: int = Field(0, ge=0, le=200)
+    multiple_choice: int = Field(0, ge=0, le=200)
+    fill_blank: int = Field(0, ge=0, le=200)
+    short_answer: int = Field(0, ge=0, le=200)
+    focus: str = Field("", description="本模块出题侧重点")
+
+
+class DirectAllocationInput(BaseModel):
+    """Existing-module allocation payload for direct quiz dispatch."""
+
+    module_id: str = Field(..., min_length=1, description="已存在的知识模块 ID")
+    single_choice: int = Field(0, ge=0, le=200)
+    multiple_choice: int = Field(0, ge=0, le=200)
+    fill_blank: int = Field(0, ge=0, le=200)
+    short_answer: int = Field(0, ge=0, le=200)
+    focus: str = Field("", description="本模块出题侧重点")
+
+
+class DirectDispatchQuizRequest(BaseModel):
+    """Direct quiz dispatch payload bypassing Agent 1 LLM planning."""
+
+    title: str = Field(..., min_length=1, description="题集标题")
+    style_notes: str = Field("", description="难度或出题风格要求")
+    adaptive_mode: bool = Field(False, description="是否按薄弱点自适应重配题量")
+    modules: Optional[list[DirectModuleInput]] = None
+    allocations: Optional[list[DirectAllocationInput]] = None
+
+
+class DirectDispatchQuizResponse(BaseModel):
+    """Response returned immediately after dispatching async quiz generation."""
+
+    quiz_set_id: str
+    conversation_id: str
+    title: str
+    total_count: int
+    total_batches: int
+    status: Literal["generating", "ready", "partial_failed", "failed"] = "generating"
+    adaptive_mode: bool = False
+    recommendation_note: str = ""
+    frontend_url: str
