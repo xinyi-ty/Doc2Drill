@@ -43,6 +43,7 @@ app = FastAPI(title="DOC2Drill API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_project_config().app.cors_origins,
+    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|dsh-app://app)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

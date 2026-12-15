@@ -1,5 +1,6 @@
 """DOC2Drill thin HTTP-forwarding MCP server for DeepSeek Harness (dsh)."""
 
+import json
 import os
 import sys
 from typing import Any
@@ -97,13 +98,16 @@ async def dispatch_quiz_generation(
 
     Provide EITHER `modules` (for first-time generation after reading files) OR
     `allocations` (to reuse existing `module_id`s from `get_conversation_workspace`):
+    - For adaptive consolidation on weak areas, first call `get_review_and_weakness`,
+      then reuse `module_id`s via `allocations` with `adaptive_mode=True`.
     - Each item in `modules`: {"title": str, "content": str, "summary": str (opt),
       "single_choice": int (0), "multiple_choice": int (0), "fill_blank": int (0),
       "short_answer": int (0), "focus": str (opt)}
     - Each item in `allocations`: {"module_id": str, "single_choice": int (0),
       "multiple_choice": int (0), "fill_blank": int (0), "short_answer": int (0),
       "focus": str (opt)}
-    Returns `quiz_set_id` and `frontend_url` immediately while Agent 2 runs in background.
+    Returns `quiz_set_id`, `frontend_url`, and `card_fence` immediately while Agent 2 runs in background.
+    Always include the returned `card_fence` verbatim in your reply so the native interactive quiz card renders in chat.
     """
     body: dict[str, Any] = {
         "title": title,
@@ -114,12 +118,24 @@ async def dispatch_quiz_generation(
         body["modules"] = modules
     if allocations is not None:
         body["allocations"] = allocations
-    return await _api_request(
+    res = await _api_request(
         "POST",
         f"/api/conversations/{conversation_id}/quiz-sets/dispatch",
         json_body=body,
         timeout=30.0,
     )
+    if res.get("ok") and isinstance(res.get("data"), dict):
+        data = res["data"]
+        card_payload = json.dumps(
+            {
+                "quiz_set_id": data.get("quiz_set_id"),
+                "conversation_id": data.get("conversation_id"),
+                "title": data.get("title"),
+            },
+            ensure_ascii=False,
+        )
+        data["card_fence"] = f"```quizflow\n{card_payload}\n```"
+    return res
 
 
 @mcp.tool()
